@@ -4355,6 +4355,158 @@ class BallLook:
                        for circle in _rings_nearby(self.lightness, cx, cy, radius))
 
 
+# A dark ball on a dark colourless cloth (the black 8 on the black table)
+# shows no edge circle finding can use, nor (number turned away) a badge:
+# it is proposed from its highlight (``dark_cloth_balls``) on a cloth with
+# no colour (chroma below DARK_CLOTH_CHROMA) darker than DARK_CLOTH_L (Lab
+# L; synthetic black 17, real black tables 9-17, Lucky Shot 30; the next
+# lightest colourless cloth, grey, 106). A spot DARK_SPOT_RISE above its
+# surroundings at the highlight's size (real 8s: 114 or more with the
+# number turned away, synthetic 46), round enough to be one (Hessian
+# eigenvalue ratio DARK_SPOT_ROUND: real 8s 0.26 at the 5th percentile, a
+# crescent; synthetic 0.3; along a line ~0) and on a body darker than
+# DARK_BALL_L round it (real 8s 10-23, synthetic ~20; a stick's metal joint
+# ~100) is a ball's highlight when ``BallLook`` agrees.
+DARK_CLOTH_L = 50.0
+DARK_CLOTH_CHROMA = 8.0
+DARK_SPOT_RISE = 40.0
+DARK_SPOT_ROUND = .25
+DARK_BALL_L = 45.0
+# ...its core (0.35 radii) as dark and less coloured than DARK_BALL_CHROMA,
+# and its bright piece no longer than DARK_SPOT_LONG radii (the guide's
+# lines and ring are long, 2.5 radii and more; their ends and junctions
+# pass for spots; a highlight with the badge beside it up to ~1.6).
+DARK_BALL_CHROMA = 12.0
+DARK_SPOT_LONG = 1.8
+# ...and no more than DARK_SPOT_COLOURED of the ring 0.3-0.6 radii round the
+# spot strongly coloured (twice DARK_BALL_CHROMA).
+DARK_SPOT_COLOURED = .15
+
+
+def dark_cloth_balls(look: "BallLook", found, width: int, height: int) -> list[tuple[float, float]]:
+    """Balls on a dark colourless cloth found from their highlight (see the
+    constants above), ROI px: each a spot's position less the frame's
+    highlight offset, CLOTH_COLOURED_GAP radii or more from ``found`` and
+    from each other. Synthetic black cloth (turned balls): the 8 found in
+    167 of the 181 frames where circle finding proposed nothing for it,
+    0.06 radii off typical, 0.13 at the 90th percentile; real black tables
+    (public screenshots): 6 such 8s found, no other ball added except one
+    where the game's ring was drawn red and no ghost was found."""
+    radius = look.radius
+    k = max(3, int(round(radius * .9)) | 1)
+    opened = cv2.morphologyEx(look.smooth, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    top = look.smooth - opened
+    peak = (top >= DARK_SPOT_RISE) & (top >= cv2.dilate(top, np.ones((5, 5), np.uint8)))
+    ys, xs = np.nonzero(peak)
+    if len(xs) == 0:
+        return []
+    # Each spot's bright piece (down to half its own rise, the balls found
+    # painted out): the guide's lines and ring are long and evenly bright,
+    # so they stay joined up (their round line ends and junctions pass for
+    # spots); a highlight is small, a badge at the rim beside it too.
+    lit = top.copy()
+    for fx, fy in found:
+        cv2.circle(lit, (int(round(fx)), int(round(fy))), int(round(radius * 1.05)), 0, -1)
+    pad = int(np.ceil(radius * 2))
+
+    def piece_length(px: int, py: int) -> float:
+        x0, x1 = max(0, px - pad), min(width, px + pad + 1)
+        y0, y1 = max(0, py - pad), min(height, py + pad + 1)
+        level = max(DARK_SPOT_RISE / 2, float(top[py, px]) * .5)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats((lit[y0:y1, x0:x1] >= level).astype(np.uint8),
+                                                                connectivity=8)
+        label = labels[py - y0, px - x0]
+        if label == 0:
+            return 0.0
+        # (Reaching the window's edge: longer than the window.)
+        return float(np.hypot(stats[label, cv2.CC_STAT_WIDTH], stats[label, cv2.CC_STAT_HEIGHT]))
+    # Curvature at the highlight's scale: a spot falls off every way, a line
+    # (the guide, the stick's edge) only across itself.
+    sigma = max(1.0, radius * .18)
+    g = cv2.GaussianBlur(look.lightness, (0, 0), sigma)
+    lxx = cv2.Sobel(g, cv2.CV_32F, 2, 0, ksize=3)
+    lyy = cv2.Sobel(g, cv2.CV_32F, 0, 2, ksize=3)
+    lxy = cv2.Sobel(g, cv2.CV_32F, 1, 1, ksize=3)
+    chroma = np.hypot(look.lab[:, :, 1].astype(np.float32) - 128, look.lab[:, :, 2].astype(np.float32) - 128)
+    spots = []
+    for i in np.argsort(-top[ys, xs]):
+        sx, sy = float(xs[i]), float(ys[i])
+        if any((sx - fx) ** 2 + (sy - fy) ** 2 < (radius * 1.05) ** 2 for fx, fy in found):
+            continue        # (a ball found already: its own highlight or badge)
+        if piece_length(int(xs[i]), int(ys[i])) > radius * DARK_SPOT_LONG:
+            continue
+        a, b, c = -lxx[ys[i], xs[i]], -lyy[ys[i], xs[i]], -lxy[ys[i], xs[i]]
+        mean, half = (a + b) / 2, float(np.hypot((a - b) / 2, c))
+        spots.append((sx, sy, mean + half > 0 and (mean - half) / (mean + half) >= DARK_SPOT_ROUND))
+    ox, oy = look.offset
+    # One ball, several spots (its highlight and, at the rim, its badge):
+    # each round spot read as the highlight gives a centre; the centre whose
+    # circle holds the spots around it best is tried first (read off the
+    # badge instead, the highlight lies just outside it).
+    unlike = np.abs(look.lightness - look.cloth)
+    candidates = []
+    for sx, sy, round_ in spots:
+        if not round_:
+            continue
+        cx, cy = sx - ox * radius, sy - oy * radius
+        gaps = [np.hypot(qx - cx, qy - cy) for qx, qy, _ in spots]
+        fit = sum(g <= radius for g in gaps) - sum(radius < g <= radius * 2.2 for g in gaps)
+        # (Both readings holding every spot: the one on the ball itself
+        # differs most from the cloth over its circle, the spots left out;
+        # read off a badge it lies partly on the cloth. Synthetic 8s, 40
+        # such ties: 0.14 radii off typical, 3 more than half a radius.)
+        x0, x1 = max(0, int(cx - radius) - 1), min(width, int(cx + radius) + 2)
+        y0, y1 = max(0, int(cy - radius) - 1), min(height, int(cy + radius) + 2)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        disc = np.hypot(xx - cx, yy - cy) <= radius * .9
+        for qx, qy, _ in spots:
+            disc &= np.hypot(xx - qx, yy - qy) > radius * .3
+        body = float(np.mean(unlike[y0:y1, x0:x1][disc])) if disc.any() else 0.0
+        candidates.append((-fit, -body, len(candidates), sx, sy, cx, cy))
+    taken = [tuple(p) for p in found]
+    out = []
+    for _, _, _, sx, sy, cx, cy in sorted(candidates):
+        if not (radius * .75 <= cx <= width - radius * .75 and radius * .75 <= cy <= height - radius * .75):
+            continue
+        if any((cx - tx) ** 2 + (cy - ty) ** 2 < (radius * CLOTH_COLOURED_GAP) ** 2 for tx, ty in taken):
+            continue
+        # A ball's own bright parts (highlight, badge) lie on it: a spot just
+        # outside the circle means this spot was not its highlight (a badge
+        # at the rim is brighter than the highlight).
+        if any(radius < np.hypot(qx - cx, qy - cy) <= radius * 1.5 for qx, qy, _ in spots):
+            continue
+        reach = int(np.ceil(radius * 1.25)) + 1
+        x0, x1 = max(0, int(cx) - reach), min(width, int(cx) + reach + 1)
+        y0, y1 = max(0, int(cy) - reach), min(height, int(cy) + reach + 1)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        d = np.hypot(xx - cx, yy - cy)
+        light = look.lightness[y0:y1, x0:x1]
+        # A highlight lies on the black ball: round it only the ball's dark
+        # body and the colourless cloth (a coloured ball's badge has its
+        # colour beside it, a gilded rail its pattern; real and synthetic
+        # 8s: none).
+        ds = np.hypot(xx - sx, yy - sy)
+        beside = (ds >= radius * .3) & (ds <= radius * .6)
+        if beside.any() and float(np.mean(chroma[y0:y1, x0:x1][beside] > 2 * DARK_BALL_CHROMA)) > DARK_SPOT_COLOURED:
+            continue
+        clear = ds > radius * .35
+        body = (d <= radius * .8) & clear
+        core = (d <= radius * .35) & clear
+        if not body.any() or not core.any() or float(np.median(light[body])) > DARK_BALL_L:
+            continue
+        # Its core is the ball itself, dark and colourless (on a stick's
+        # metal joint or coloured shaft it is neither). Its darker part: the
+        # badge can lie there.
+        if (float(np.percentile(light[core], 25)) > DARK_BALL_L
+                or float(np.median(chroma[y0:y1, x0:x1][core])) > DARK_BALL_CHROMA):
+            continue
+        if not look.cloth_coloured_ball(cx, cy):
+            continue
+        out.append((cx, cy))
+        taken.append((cx, cy))
+    return out
+
+
 _RING_NEAR_SHIFTS = np.arange(-.25, .26, .125)
 _RING_NEAR_SIZES = (.8, .85, .9, .95, 1.0, 1.05)
 
@@ -4669,6 +4821,32 @@ def find_balls(roi: np.ndarray, gray: np.ndarray, min_r: int, max_r: int, shared
                 shared.setdefault("cloth_like", []).append((cx, cy, item[3], cloth_fraction))
     elif cloth_like and shared is not None and sites is None:
         shared.setdefault("cloth_like", []).extend((item[1], item[2], item[3], item[0]) for item in cloth_like)
+    if (sites is None and cloth_coloured and accepted and grey and felt_lab is not None
+            and felt_lab[0] < DARK_CLOTH_L and np.hypot(felt_lab[1] - 128, felt_lab[2] - 128) < DARK_CLOTH_CHROMA):
+        # A dark ball on a dark colourless cloth: no circle was proposed for
+        # it (synthetic black cloth: the 8 missed in 181 of 250 frames); it
+        # is found from its highlight.
+        confident = [item for item in accepted if item[0] <= .35 and (item[1], item[2]) not in from_badge]
+        radius = float(np.median([item[3] for item in confident])) if confident else typical
+        centres = [(item[1], item[2]) for item in accepted]
+        offset = shared.get("highlight") if shared is not None else None
+        look = BallLook(roi, centres, [(c[1], c[2]) for c in confident], radius, offset, roi_hsv)
+        if shared is not None:
+            shared["highlight"] = look.offset
+        r = int(round(radius))
+        for fx, fy in dark_cloth_balls(look, centres, tw, th):
+            cx, cy = int(round(fx)), int(round(fy))
+            reach = int(np.ceil(r * .62)) + 1
+            x0, x1 = max(0, cx - reach), min(tw, cx + reach + 1)
+            y0, y1 = max(0, cy - reach), min(th, cy + reach + 1)
+            yy, xx = np.ogrid[y0:y1, x0:x1]
+            dist2 = (xx - cx) ** 2 + (yy - cy) ** 2
+            patch = roi_hsv[y0:y1, x0:x1].astype(np.int16)
+            inner, centre = patch[dist2 <= (r * .62) ** 2], patch[dist2 <= (r * .4) ** 2]
+            # (Last in any clash with a circle found otherwise.)
+            accepted.append((.99, cx, cy, r, float(np.median(inner[:, 1])), float(np.median(inner[:, 2])),
+                             float(np.mean((inner[:, 1] < 90) & (inner[:, 2] > 150))),
+                             float(np.mean((centre[:, 0] < 30) & (centre[:, 1] > 70) & (centre[:, 2] < 90)))))
     # Balls never overlap (touching balls are one diameter apart). Two
     # proposals on the same ball are ~0.3 diameters apart; touching rack
     # balls can look as close as ~0.75 diameters when the radius estimate is
