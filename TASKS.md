@@ -20,6 +20,7 @@ Border rules:
 ## In progress
 | Task | Area | Who | Branch |
 |---|---|---|---|
+| Black 8 ball on the near-black Lucky Shot cloth (without the network) | detector | Jartartarta | `jartartarta/black-eight` |
 
 ## Next — Jartartarta (detector / precision)
 - [ ] **Ball-proposal network, stick cases:** collect own frames with `frame_collector.py` (slow aiming with the stick across balls, cue ball against a cushion), label them (detector + network, checked by eye, never committed), retrain; switch the network on once it beats circle finding on `outputs/bad` too. Also: with the network on, a cue ball boxed in against a cushion beside the ghost ring keeps the network's centre (3.9 px off on the real frame; the rim fit cannot run there).
@@ -33,7 +34,6 @@ Border rules:
 - [ ] **Stripes on pale cloths, leftovers** (white, light grey, beige, sky): about 1 in 100 striped balls is never proposed by circle finding (in the 19-cloth sweep: white 10, sky 12, beige 7, light grey 3), e.g. white seed 40018, where stripes 9 and 15 are missed, two false balls appear and in its scatter/pot shots the cue ball is wrong too; a stripe frozen against a cushion or packed beside others keeps its circle (up to ~0.5 radius off); the band fit (#38) is checked on synthetic bands only (straight, and since #39 turned belts), so try it on a real pale-table screenshot (Miniclip draws its stripes in 3D).
 - [ ] **Light grey near shots:** beside the ring and the struck ball only a short lit arc of the cue ball shows and the knee lies ~2 px inside the rim, so the fit gives up (7 of 100 synthetic near shots 4-7 px off).
 - [ ] **Ball under the stick:** boxed in by a rack (seed 40025, 11 cloths) or a stripe whose middle the stick covers (seed 40015, 15 cloths) is dropped as a stick ring.
-- [ ] **Black 8 ball on the near-black Lucky Shot cloth:** missed in most synthetic frames (turned balls 38/150, flat 85/150); with its number turned away circle finding proposes no circle for it at all, so the highlight test (#39) never sees it.
 - [ ] White cloth leftovers: a ball lying on the table's watermark lettering keeps its circle-finding centre (the letters' edges read as a second rim); check on a live white table.
 
 ## Next — Codingchancer (overlay + simulator)
