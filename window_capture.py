@@ -141,13 +141,60 @@ def window_under(rect: dict, skip_process: int | None = None) -> int | None:
             client = _client_rect(hwnd)
             if client and client[2] > 0 and client[3] > 0 and \
                     client[0] <= cx < client[0] + client[2] and client[1] <= cy < client[1] + client[3]:
-                title = _title(hwnd)
-                if title in MIRROR_TITLES or title.startswith(MIRROR_TITLE_PREFIXES):
+                if _is_mirror_title(_title(hwnd)):
                     return int(hwnd)
                 if first is None:
                     first = int(hwnd)
         hwnd = _user32.GetWindow(hwnd, _GW_HWNDNEXT)
     return first
+
+
+def _is_mirror_title(title: str) -> bool:
+    return title in MIRROR_TITLES or title.startswith(MIRROR_TITLE_PREFIXES)
+
+
+def find_mirror_window(skip_process: int | None = None) -> int | None:
+    """The mirror window known by title, wherever it is on the desktop.
+
+    Unlike ``window_under`` this does not need the guide to lie over it:
+    it is how the table is found again after the mirror window was moved,
+    resized or maximised. Of several, the largest wins.
+    """
+    if sys.platform != "win32":
+        return None
+    skip_process = os.getpid() if skip_process is None else skip_process
+    best = None
+    hwnd = _user32.GetTopWindow(None)
+    while hwnd:
+        pid = wintypes.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value != skip_process and _user32.IsWindowVisible(hwnd) and not _user32.IsIconic(hwnd) \
+                and not _cloaked(hwnd) and _is_mirror_title(_title(hwnd)):
+            client = _client_rect(hwnd)
+            if client and client[2] > 0 and client[3] > 0 and (best is None or client[2] * client[3] > best[0]):
+                best = (client[2] * client[3], int(hwnd))
+        hwnd = _user32.GetWindow(hwnd, _GW_HWNDNEXT)
+    return None if best is None else best[1]
+
+
+def window_picture(hwnd: int) -> tuple[np.ndarray, int, int] | None:
+    """The window's whole picture (BGR) and its top-left on screen (physical px).
+
+    None when the window is gone, minimised or gives no picture. Its GDI
+    objects are released before returning (this is for the occasional
+    table search, not for every frame).
+    """
+    if sys.platform != "win32" or not _user32.IsWindow(hwnd):
+        return None
+    client = _client_rect(hwnd)
+    if client is None or client[2] <= 0 or client[3] <= 0:
+        return None
+    capture = WindowCapture(hwnd)
+    try:
+        frame = capture.grab({"left": client[0], "top": client[1], "width": client[2], "height": client[3]})
+    finally:
+        capture.close()
+    return None if frame is None else (frame, client[0], client[1])
 
 
 class WindowCapture:
