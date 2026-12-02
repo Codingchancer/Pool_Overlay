@@ -214,13 +214,16 @@ def render(count: int, split: str, workers: int):
 REAL_SCALE = 2.5
 
 
-def import_real(root: Path, name: str, ball_class: str = "ball"):
+def import_real(root: Path, name: str, ball_class: str = "ball", scale: float = REAL_SCALE):
     """Real 8 Ball Pool screenshots with hand-drawn ball boxes (a COCO export
     with train/valid/test folders, e.g. from Roboflow Universe) -> table
     crops at the network's input size with every labelled ball's centre
     (class -1: the labels give no class), in DATA/real-<name>-<split>/, and
     frames.json there: each whole frame's path and its ball centres (frame
-    px after REAL_SCALE) for measuring the detector on it.
+    px after ``scale``) for measuring the detector on it. ``ball_class`` is
+    the label name of a ball, or several separated by commas (sets that
+    label solids, stripes, the 8 and the cue ball apart); ``scale`` brings
+    the frames to mirror size (1 for full-size screenshots).
 
     A frame is left out when no table is found on it (menus, the spin
     screen, a turned copy) or it has no ball label (some exports have
@@ -231,7 +234,8 @@ def import_real(root: Path, name: str, ball_class: str = "ball"):
     for split_dir in sorted(p for p in root.iterdir() if (p / "_annotations.coco.json").is_file()):
         split = {"valid": "val"}.get(split_dir.name, split_dir.name)
         coco = json.loads((split_dir / "_annotations.coco.json").read_text())
-        wanted = {c["id"] for c in coco["categories"] if c["name"] == ball_class}
+        names = {n.strip().lower() for n in ball_class.split(",")}
+        wanted = {c["id"] for c in coco["categories"] if c["name"].strip().lower() in names}
         boxes: dict[int, list] = {}
         for a in coco["annotations"]:
             if a["category_id"] in wanted:
@@ -245,15 +249,15 @@ def import_real(root: Path, name: str, ball_class: str = "ball"):
                 skipped["no labels"] += 1
                 continue
             frame = cv2.imread(str(split_dir / im["file_name"]), cv2.IMREAD_COLOR)
-            big = cv2.resize(frame, None, fx=REAL_SCALE, fy=REAL_SCALE, interpolation=cv2.INTER_CUBIC)
+            big = frame if scale == 1 else cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
             table = detector.find_table_bounds(big)
             if table is None or not 1.7 <= table[2] / max(1, table[3]) <= 2.3 or table[2] < big.shape[1] * .4:
                 skipped["no table"] += 1
                 continue
             x, y, w, h = table
             # Box centre in pixel-centre coordinates of the scaled frame.
-            centres = [((bx + bw / 2) * REAL_SCALE - .5, (by + bh / 2) * REAL_SCALE - .5) for bx, by, bw, bh in bxs]
-            radius = float(np.median([(bw + bh) / 4 for _, _, bw, bh in bxs])) * REAL_SCALE
+            centres = [((bx + bw / 2) * scale - .5, (by + bh / 2) * scale - .5) for bx, by, bw, bh in bxs]
+            radius = float(np.median([(bw + bh) / 4 for _, _, bw, bh in bxs])) * scale
             centres = [(cx, cy) for cx, cy in centres if x - radius <= cx <= x + w + radius
                        and y - radius <= cy <= y + h + radius]
             if not centres:
@@ -266,7 +270,7 @@ def import_real(root: Path, name: str, ball_class: str = "ball"):
             sx, sy = w / bn.INPUT_W, h / bn.INPUT_H
             rows.append((f"{stem}.png", [(bn.to_input(cx - x, sx), bn.to_input(cy - y, sy), -1) for cx, cy in centres],
                          radius / sx))
-            frames.append({"file": str(split_dir / im["file_name"]), "scale": REAL_SCALE, "table": list(table),
+            frames.append({"file": str(split_dir / im["file_name"]), "scale": scale, "table": list(table),
                            "radius": radius, "balls": centres})
         (out / "labels.json").write_text(json.dumps(rows))
         (out / "frames.json").write_text(json.dumps(frames))
@@ -666,7 +670,8 @@ def main():
     i = sub.add_parser("import-real")
     i.add_argument("root", help="COCO export folder with train/valid/test subfolders")
     i.add_argument("--name", required=True)
-    i.add_argument("--ball-class", default="ball")
+    i.add_argument("--ball-class", default="ball", help="ball label name(s), comma-separated")
+    i.add_argument("--scale", type=float, default=REAL_SCALE, help="to mirror size (1 for full-size screenshots)")
     er = sub.add_parser("eval-real")
     er.add_argument("--split", default="real-8bd-scenes-test")
     er.add_argument("--modes", default="off,only+trust")
@@ -688,7 +693,7 @@ def main():
         train(args.epochs, args.batch, args.lr, args.workers, split_list(args.real), args.real_share, args.init,
               split_list(args.val_real))
     elif args.cmd == "import-real":
-        import_real(Path(args.root), args.name, args.ball_class)
+        import_real(Path(args.root), args.name, args.ball_class, args.scale)
     elif args.cmd == "eval-real":
         eval_real(args.split, args.modes.split(","))
     elif args.cmd == "split-real":
