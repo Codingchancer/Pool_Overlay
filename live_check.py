@@ -59,6 +59,27 @@ def angle_diff(a, b):
     return abs((a - b + 180) % 360 - 180)
 
 
+GUIDE_AREA_KEY = "overlay/geometry_v2"
+
+
+def saved_guide_area():
+    """The user's saved guide area. The check fits the guide to its own test
+    window and the app saves that; left there, the next real start put the
+    guide where the test window was, not over the mirror."""
+    from PySide6.QtCore import QSettings
+    return QSettings("Codex", "PoolPracticeOverlay").value(GUIDE_AREA_KEY)
+
+
+def restore_guide_area(value):
+    from PySide6.QtCore import QSettings
+    settings = QSettings("Codex", "PoolPracticeOverlay")
+    if value is None:
+        settings.remove(GUIDE_AREA_KEY)
+    else:
+        settings.setValue(GUIDE_AREA_KEY, value)
+    settings.sync()
+
+
 def main_cli():
     parser = argparse.ArgumentParser()
     parser.add_argument("--scenes", type=int, default=12)
@@ -72,6 +93,7 @@ def main_cli():
     table = subprocess.Popen([PYTHON, str(HERE / "fake_game.py"), "--seed", str(args.seed),
                               "--interval", str(args.interval), "--truth", str(truth_file)], env=env)
     time.sleep(2.5)
+    user_area = saved_guide_area()
     app = subprocess.Popen([PYTHON, str(HERE / "main.py")], env=env)
     results = []
     try:
@@ -105,8 +127,14 @@ def main_cli():
                 continue
             cleaned = cv2.imread(str(work / "cleaned.png"))
             capture = cv2.imread(str(work / "capture.png"))
+            # With window capture (the analysis process) the guide is not in
+            # the frames and no layer.png is written: then the whole frame is
+            # compared. (It used to come from Fit table's desktop grab, which
+            # now reads the mirror window instead.)
             layer = cv2.imread(str(work / "layer.png"), cv2.IMREAD_UNCHANGED)
-            if cleaned is None or capture is None or layer is None or cleaned.shape[:2] != (oh, ow):
+            if layer is not None and layer.shape[:2] != (oh, ow):
+                layer = None
+            if cleaned is None or capture is None or cleaned.shape[:2] != (oh, ow):
                 continue
             if capture.shape != cleaned.shape:
                 # A stale capture.png: Fit table's whole-desktop grab, which
@@ -125,7 +153,8 @@ def main_cli():
                 continue
             seed, crop, truth = match
             judged.add(seed)
-            covered = layer[:, :, 3] > 0
+            covered = layer[:, :, 3] > 0 if layer is not None else np.ones(cleaned.shape[:2], bool)
+            where = "under the guide" if layer is not None else "whole frame (no guide in it)"
             before = np.abs(capture.astype(int) - crop).max(axis=2)[covered]
             after = np.abs(cleaned.astype(int) - crop).max(axis=2)[covered]
             d = main.detect(cleaned)
@@ -150,12 +179,17 @@ def main_cli():
             elif d.target is not None:
                 problems.append(f"target {d.target} reported, aim hits no ball")
             results.append((seed, problems))
-            print(f"scene {seed}: {'ok' if not problems else '; '.join(problems)} | under the guide: "
+            print(f"scene {seed}: {'ok' if not problems else '; '.join(problems)} | {where}: "
                   f"capture off by up to {int(before.max())} levels, after subtraction p99 "
                   f"{np.percentile(after, 99):.0f} / max {int(after.max())}")
     finally:
         app.terminate()
         table.terminate()
+        try:
+            app.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+        restore_guide_area(user_area)
     passed = sum(1 for _, p in results if not p)
     print(f"\n{passed}/{len(results)} live scenes matched the truth")
     return 0 if results and passed == len(results) else 1

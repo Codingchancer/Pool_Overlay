@@ -22,7 +22,7 @@ from capture import (GUIDE_COLOURS, GUIDE_THICKNESS, PAINT_SETTLE, DEFAULT_STYLE
                      render_guide_layer, save_guide_style, shown_layer)
 from detector import Detection, find_table_bounds
 from tracking import ShotTracker, change_thumbnail, screen_changed  # noqa: F401 (re-exported)
-from window_capture import WindowCapture, window_under
+from window_capture import WindowCapture, find_mirror_window, window_picture, window_under
 from analysis_process import AnalysisProcess
 from simulator_ui import ScreenshotTester, ShotSimulator
 
@@ -377,6 +377,113 @@ class AnalysisTask(QRunnable):
             self.signals.failed.emit(str(exc))
 
 
+def table_whole(table: tuple[int, int, int, int] | None, width: int, height: int, edge: int = 3) -> bool:
+    """Whether a table found in a ``width`` x ``height`` area lies clear of its border.
+
+    The guide's area is fitted with a margin round the table. A table that
+    reaches the area's border is one the area cuts off: with part of the
+    real table in it the detector fits a smaller one ending there (moved
+    mirror window: 510 px wide instead of 727).
+    """
+    if table is None:
+        return False
+    x, y, w, h = table
+    return x > edge and y > edge and x + w < width - edge and y + h < height - edge
+
+
+class RefitWatch:
+    """When to look for the table outside the guide's area.
+
+    The guide only analyses its own area. When the mirror window is moved,
+    resized or maximised after the table was fitted (or the fit at start ran
+    before the game showed the table), that area no longer holds the whole
+    table: every frame says "Table not found", or a table cut off at the
+    area's border is fitted (``table_whole``). After ``NO_TABLE_SECONDS`` of
+    that, the table is looked for in the whole mirror window, at most once
+    every ``RETRY_SECONDS`` while it stays missing (menus and the game's
+    full-screen pictures show no table: nothing is found, nothing moves).
+    """
+    NO_TABLE_SECONDS = 1.0
+    RETRY_SECONDS = 3.0
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.missing_since: float | None = None
+        self.tried_at = float("-inf")
+
+    def seen(self, whole_table: bool, now: float):
+        """Record whether the last analysed frame showed the whole table."""
+        if whole_table:
+            self.missing_since = None
+        elif self.missing_since is None:
+            self.missing_since = now
+
+    def due(self, now: float) -> bool:
+        return (self.missing_since is not None and now - self.missing_since >= self.NO_TABLE_SECONDS
+                and now - self.tried_at >= self.RETRY_SECONDS)
+
+    def tried(self, now: float):
+        self.tried_at = now
+
+
+def table_inside(table: tuple[int, int, int, int], area: dict, slack: int = 2) -> bool:
+    """Whether a table (physical x, y, w, h) lies within ``area`` (physical rect dict)."""
+    x, y, w, h = table
+    return (x >= area["left"] - slack and y >= area["top"] - slack
+            and x + w <= area["left"] + area["width"] + slack and y + h <= area["top"] + area["height"] + slack)
+
+
+def table_in_window(hwnd: int | None) -> tuple[int, int, int, int] | None:
+    """The table in a window's whole picture, in physical screen px, or None."""
+    if hwnd is None:
+        return None
+    picture = window_picture(hwnd)
+    if picture is None:
+        return None
+    frame, left, top = picture
+    table = find_table_bounds(frame)
+    if table is None:
+        return None
+    x, y, width, height = table
+    return left + x, top + y, width, height
+
+
+class RefitSignals(QObject):
+    done = Signal(object)
+
+
+class RefitTask(QRunnable):
+    """Look for the table outside the guide's area, away from the window thread.
+
+    In the mirror window's own picture when the mirror is known by title
+    (only there: a pool video on another monitor must not pull the guide
+    away); otherwise in the whole desktop with the guide removed, as Fit
+    table does. A fit on a 2560 px picture takes ~0.2 s.
+    """
+    def __init__(self, hwnd: int | None, plan: GrabPlan | None):
+        super().__init__()
+        self.hwnd = hwnd
+        self.plan = plan
+        self.signals = RefitSignals()
+
+    def run(self):
+        table = None
+        try:
+            if self.hwnd is not None:
+                table = table_in_window(self.hwnd)
+            elif self.plan is not None:
+                frame = grab_clean(_capture_for_this_thread(), self.plan)
+                found = None if frame is None else find_table_bounds(frame)
+                if found is not None:
+                    table = (self.plan.region["left"] + found[0], self.plan.region["top"] + found[1],
+                             found[2], found[3])
+        except Exception:
+            table = None
+        self.signals.done.emit(table)
+
+
 class Overlay(QWidget):
     def __init__(self):
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
@@ -610,6 +717,10 @@ class Control(QMainWindow):
         self._mirror_checked_at = 0.0
         self._mirror_overlay: dict | None = None
         self._analysed_at: list[float] = []
+        # Finds the table again when the guide's area stops showing it.
+        self.refit_watch = RefitWatch()
+        self._refit_pending = False
+        self._refit_task = None
         self.label = QLabel("Position the guide over the complete pool table, then enable it.")
         self.label.setWordWrap(True)
         self.toggle = QPushButton("Enable guide")
@@ -761,13 +872,24 @@ class Control(QMainWindow):
         self.overlay.setGeometry(physical_to_logical(left, top, right - left, bottom - top))
         self.overlay.settings.setValue("overlay/geometry_v2", self.overlay.saveGeometry())
         self.overlay.update()
+        self.refit_watch.reset()
 
     def fit_table(self):
-        """Find the table on the full desktop and resize the guide around it."""
+        """Find the table (in the mirror window, else on the full desktop) and resize the guide around it."""
         if time.monotonic() - self.overlay.painted_at < PAINT_SETTLE:
             QTimer.singleShot(100, self.fit_table)
             return
         try:
+            # The mirror window's own picture first: no guide in it, and a
+            # pool picture on another monitor cannot be taken for the table.
+            table = table_in_window(find_mirror_window())
+            if table is not None:
+                self._place_overlay_on_table(*table)
+                self.label.setText("Table fitted · finish positioning, then enable the guide")
+                if self.overlay.active:
+                    self.last_thumbnail = None
+                    QTimer.singleShot(150, self.analyze)
+                return
             desktop = self.capture.monitors[0]
             frame = self._grab_without_overlay(desktop)
             if frame is None:
@@ -852,6 +974,7 @@ class Control(QMainWindow):
         self.overlay.set_active(active)
         self.toggle.setText("Disable guide" if active else "Enable guide")
         self.redetect.setEnabled(active)
+        self.refit_watch.reset()
         if active:
             self.last_thumbnail = None
             self.analyze(); self.timer.start()
@@ -874,6 +997,7 @@ class Control(QMainWindow):
             self._pause_process()
             self.label.setText("Positioning mode · analysis paused")
             return
+        self._maybe_refit()
         if self._use_process(self.overlay.capture_rect()):
             return
         self._pause_process()
@@ -989,8 +1113,41 @@ class Control(QMainWindow):
         self._show(detection, geometry, source)
         self._next_frame()
 
+    def _maybe_refit(self):
+        """No table in the guide's area for a while: look for it outside (``RefitWatch``)."""
+        now = time.monotonic()
+        if self._refit_pending or not self.overlay.active or self.overlay.adjusting \
+                or not self.refit_watch.due(now):
+            return
+        self.refit_watch.tried(now)
+        hwnd = find_mirror_window()
+        plan = None if hwnd is not None else self._grab_plan(self.capture.monitors[0])
+        task = RefitTask(hwnd, plan)
+        task.signals.done.connect(self._refit_done)
+        self._refit_pending = True
+        self._refit_task = task  # keep its signals alive until it reports
+        self.thread_pool.start(task)
+
+    def _refit_done(self, table):
+        self._refit_pending = False
+        self._refit_task = None
+        if table is None or not self.overlay.active or self.overlay.adjusting:
+            return
+        if table_inside(table, self.overlay.capture_rect()):
+            return  # already looking there: the table is hidden for another reason
+        self._place_overlay_on_table(*table)
+        self.label.setText("Table moved · guide fitted to it again")
+        self.last_thumbnail = None
+        # The mirror window was right, only the area was wrong: back to
+        # window capture at once rather than after the screen-capture spell.
+        self._no_table_count = 0
+        self._window_failed_at = -1e9
+        self.analyze()
+
     def _show(self, detection: Detection, geometry: QRect, source: str):
         """Steady the new detection and draw it (shared by both analysis paths)."""
+        area = self.overlay.capture_rect()
+        self.refit_watch.seen(table_whole(detection.table, area["width"], area["height"]), time.monotonic())
         detection = self.cue_tracker.update(detection, geometry)
         if geometry.getRect() != self._stabilized_rect:
             # The overlay moved or was resized: old coordinates no longer apply.
