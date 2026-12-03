@@ -31,13 +31,24 @@ def tearDownModule():
 
 
 def blocked_shot():
-    """A synthetic frame whose predicted object path runs into another ball."""
+    """A synthetic frame whose predicted object path runs into another ball,
+    and whose guide without these lines survives the detect -> draw ->
+    capture loop (seed 9004, picked since knock-ons reach further, moves its
+    target 2 px with only the ball rings drawn: the loop test would not be
+    about these lines there)."""
+    from dataclasses import replace
+
     for kind in (None, "pot"):
         for seed in range(9000, 9200):
             frame, _ = fg.render(fg.random_scene(seed, kind))
             d = main.detect(frame)
             if d.knock_paths and d.knock_paths[0] and d.deflect_paths and d.deflect_paths[0]:
-                return frame, d
+                plain = replace(d, knock_paths=None, deflect_paths=None, chain_paths=None)
+                h, w = frame.shape[:2]
+                layer = main.render_guide_layer(plain, w, h, adjusting=False, active=True)
+                again = main.detect(main.remove_overlay(main.composite_overlay(frame, layer), layer))
+                if again.target is not None and again.target[:2] == d.target[:2]:
+                    return frame, d
     raise unittest.SkipTest("no synthetic shot with a blocked object path")
 
 

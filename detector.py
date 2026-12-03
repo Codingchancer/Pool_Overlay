@@ -61,9 +61,15 @@ class Detection:
     # path runs into goes (``knock_paths``), and where the moving ball goes
     # after that hit (``deflect_paths``). Two entries each when a target was
     # hit: [after the object path, after the cue path], an empty list where
-    # that path is not blocked. ``blockers`` stays as it was.
+    # that path is not blocked (also [[], after the cue ball's rebound] when
+    # the ghost sits on a cushion). ``blockers`` stays as it was.
     knock_paths: list | None = None
     deflect_paths: list | None = None
+    # The second ball-to-ball hit after the first contact: the paths of the
+    # balls a knock or deflect path runs into in turn (after its cushion
+    # bounces too). Only where those balls go; their hitters' deflections
+    # are left out. Drawn fainter (``knock_chain``).
+    chain_paths: list | None = None
     # Miniclip's power slider left of the table, when the capture includes
     # it: its outer rectangle (x, y, w, h) in frame pixels, and the power set
     # on it in percent: 0 with the cue at rest, 100 with the cue's top at the
@@ -1305,8 +1311,12 @@ def separate_cue_overlap_detections(
 
 
 def _first_obstacle(x: float, y: float, ux: float, uy: float, limit: float, radius: float,
-                    obstacles) -> tuple[float, tuple[int, int, int]] | None:
-    """Distance along a ray at which a moving ball first touches an obstacle ball."""
+                    obstacles, touching: bool = False) -> tuple[float, tuple[int, int, int]] | None:
+    """Distance along a ray at which a moving ball first touches an obstacle ball.
+
+    ``touching``: a ball the moving ball already touches (or overlaps, by a
+    pixel of detection noise) and moves towards is hit at once, at 0 (a
+    ball frozen to the one knocked on); otherwise such a ball is passed."""
     best = None
     for bx, by, br in obstacles or ():
         dx, dy = bx - x, by - y
@@ -1316,7 +1326,11 @@ def _first_obstacle(x: float, y: float, ux: float, uy: float, limit: float, radi
         if along <= 0 or across2 >= reach2:
             continue
         s = along - np.sqrt(reach2 - across2)
-        if 1e-3 < s < limit and (best is None or s < best[0]):
+        if touching and s <= 1e-3:
+            s = 0.0
+        elif not 1e-3 < s:
+            continue
+        if s < limit and (best is None or s < best[0]):
             best = (float(s), (int(bx), int(by), int(br)))
     return best
 
@@ -1330,13 +1344,17 @@ PATH_BOUNCES = 3
 def trace_bounces(start: tuple[float, float], direction: tuple[float, float],
                   bounds: tuple[int, int, int, int], radius: int,
                   max_bounces: int = 1, obstacles=None,
-                  blocked: list | None = None) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+                  blocked: list | None = None, exact: list | None = None,
+                  touching: bool = False) -> list[tuple[tuple[int, int], tuple[int, int]]]:
     """Trace a ball to the cushions and reflect it, stopping at a pocket mouth.
 
     ``bounds`` are the limits for the ball's centre (cushion nose inset by the
     radius). When ``obstacles`` (x, y, r) are given, the path ends where it
     would first touch one of those balls, and that ball is appended to
-    ``blocked`` so the overlay can mark it.
+    ``blocked`` so the overlay can mark it. ``exact`` gets each leg unrounded:
+    (start, end, unit direction), so the next hit along a chain is not
+    computed from whole pixels (a short leg's direction would be noise).
+    ``touching``: see ``_first_obstacle``.
     """
     left, top, right, bottom = bounds
     # A ball frozen on a cushion can be detected a pixel past the centre limit;
@@ -1365,17 +1383,21 @@ def trace_bounces(start: tuple[float, float], direction: tuple[float, float],
         if not options:
             break
         distance = min(options)
-        hit = _first_obstacle(x, y, ux, uy, distance, radius, obstacles)
+        hit = _first_obstacle(x, y, ux, uy, distance, radius, obstacles, touching)
         if hit is not None:
             s, ball = hit
             result.append(((int(round(x)), int(round(y))),
                            (int(round(x + ux * s)), int(round(y + uy * s)))))
+            if exact is not None:
+                exact.append(((x, y), (x + ux * s, y + uy * s), (ux, uy)))
             if blocked is not None:
                 blocked.append(ball)
             break
         end_x, end_y = x + ux * distance, y + uy * distance
         end = (int(round(end_x)), int(round(end_y)))
         result.append(((int(round(x)), int(round(y))), end))
+        if exact is not None:
+            exact.append(((x, y), (end_x, end_y), (ux, uy)))
         # A rail intersection near a pocket is treated as a pot, not a bounce.
         if min(np.hypot(end_x-px, end_y-py) for px, py in pockets) <= radius * 2.0:
             break
@@ -1454,50 +1476,186 @@ def pocket_outcome(segments, table: tuple[int, int, int, int], radius: float):
     return None, None
 
 
-# The knock-on depends on exactly where two balls touch, so a small angle
-# error after a long path (through cushions) swings it a lot: only predict it
-# for a ball reached within this many ball radii of travel. And the moving
-# ball's deflection is only drawn for a hit this far from full (sine of the
-# cut), where its direction is stable.
-KNOCK_REACH_RADII = 25.0
+# Ball-to-ball hits followed after the first contact (the struck ball's and
+# the cue ball's own paths, or the cue ball's rebound off a cushion). The
+# first hit shows where the ball run into goes and where the moving ball
+# deflects to; the second only where the next ball goes (no deflections
+# there, so the guide stays readable).
+#
+# Each hit depends on exactly where two balls touch, so a small angle error
+# swings it: a path off by a degree after 30 radii meets the next ball half
+# a radius to the side. Synthetic shots (1125, against fake_game.truth_chain;
+# a line counts as wrong when the true path never meets its ball):
+#   first hit, as now: median 1.8 deg, 90% within 10 deg, 3% wrong ball
+#     (851 lines; reached after no cushion 1.5 deg, after one 2.4; with
+#     these let through, after two 3.9 deg and 23% beyond 10, after three
+#     6.4);
+#   second hit, as now: 3.3 deg, 82% within 10 deg, 5% wrong ball (82
+#     lines); reached within 10 radii instead: 8 deg, 13% wrong; anywhere:
+#     31 deg, 30% wrong.
+# The first hit: within this many radii of travel on the moving ball's own
+# line (the table is ~62 x 30 radii of centre travel: a bank off the far
+# cushion; the old 25 stopped almost every path that had bounced), after at
+# most CHAIN_CUSHIONS cushions.
+KNOCK_REACH_RADII = 70.0
+CHAIN_CUSHIONS = 1
+# The moving ball's deflection only for a hit this far from full (sine of
+# the cut): its direction is stable and the ball does not just stop. The hit
+# ball's path only for a hit this full (cosine of the cut): a grazed ball
+# barely moves and its direction swings with every pixel of the path.
 KNOCK_MIN_CUT = .25
+KNOCK_MIN_FULL = .35
+# No line for a ball that more than this many others touch (within
+# CLUSTER_GAP radii): in a rack every ball moves at once (all wrong in the
+# synthetic shots).
+KNOCK_CLUSTER = 1
+CLUSTER_GAP = 2.3
+CHAIN_HITS = 2
+# The second hit only for a ball the first line reaches within this many
+# radii (a combination: balls close together), from a hit at least this
+# full, on a ball no other touches.
+CHAIN_REACH_RADII = 3.0
+CHAIN_MIN_FULL = .5
+CHAIN_CLUSTER = 0
+# Cushion bounces each line follows after the first and the second hit (the
+# shot's own paths follow PATH_BOUNCES): later lines are shorter. (The first
+# hit's lines followed two before; two cushions on they were mostly a guess,
+# and they crossed the whole table.)
+CHAIN_BOUNCES = (1, 0)
+
+
+def _until_pot(legs, table: tuple[float, float, float, float], radius: float) -> int | None:
+    """Index of the first of ``legs`` (start, end, ...) on which the ball
+    drops into a pocket, or None. ``trace_bounces`` stops only at a
+    pocket's mouth on the cushion line; ``pocket_outcome`` also drops a ball
+    that a leg sends into the hole from a little further along."""
+    for i, leg in enumerate(legs or []):
+        if pocket_outcome([leg[:2]], table, radius)[0] == "pot":
+            return i
+    return None
+
+
+def _legs(path):
+    """Whole-pixel segments as legs (start, end, unit direction)."""
+    legs = []
+    for (sx, sy), (ex, ey) in path or []:
+        length = float(np.hypot(ex - sx, ey - sy))
+        if length > 1e-6:
+            legs.append(((float(sx), float(sy)), (float(ex), float(ey)), ((ex - sx) / length, (ey - sy) / length)))
+    return legs
+
+
+def _strike(legs, blockers, obstacles, bounds, radius: float, max_bounces: int,
+            deflect: bool = True, reach: float = KNOCK_REACH_RADII, cushions: int | None = None,
+            cluster: int | None = None, min_full: float | None = None):
+    """The hit at the end of ``legs`` (a path's unrounded legs: start, end,
+    direction) when it ends against one of ``blockers``, else None.
+
+    Returns (hit ball's path, its legs, the ball it runs into or None,
+    moving ball's path after the hit, its legs, the ball it runs into or
+    None, the obstacles left: every ball still on its spot). Paths are in
+    whole pixels for drawing.
+
+    Same equal-mass, no-spin rule as the main shot: the hit ball leaves
+    along the line of centres, the moving ball along the tangent (nothing
+    when the hit is nearly full, as the moving ball then stops; no hit
+    ball's path when it is only grazed). A path that drops into a pocket
+    before the ball, reaches it after more than ``reach`` radii of travel
+    or more than ``cushions`` cushion bounces, or hits a ball that more than
+    ``cluster`` others touch, has no hit; nor has a hit less full than
+    ``min_full`` (cosine of the cut; default KNOCK_MIN_FULL). Both new
+    lines stop at a pocket, and at a ball they already touch and move
+    towards (a ball frozen to the one hit).
+    """
+    if not legs or not blockers:
+        return None
+    if cushions is not None and len(legs) - 1 > cushions:
+        return None
+    left, top, right, bottom = bounds
+    table = (left - radius, top - radius, right - left + 2 * radius, bottom - top + 2 * radius)
+    if _until_pot(legs, table, radius) is not None:
+        return None
+    travel = sum(float(np.hypot(b[0] - a[0], b[1] - a[1])) for a, b, _ in legs)
+    if travel > reach * radius:
+        return None
+    _, (ex, ey), (ux, uy) = legs[-1]
+    hit = min(blockers, key=lambda b: abs(np.hypot(b[0] - ex, b[1] - ey) - 2 * radius))
+    gap = float(np.hypot(hit[0] - ex, hit[1] - ey))
+    if abs(gap - 2 * radius) > max(2.5, radius * .2) or gap < 1e-6:
+        return None
+    nx, ny = (hit[0] - ex) / gap, (hit[1] - ey) / gap
+    dot = ux * nx + uy * ny
+    if dot <= 0 or (min_full is not None and dot < min_full):
+        return None
+    # The hit ball and the moving ball's old spot are not obstacles (the
+    # tracer reports the hit ball in whole pixels).
+    others = [o for o in obstacles if np.hypot(o[0] - hit[0], o[1] - hit[1]) > 1.5
+              and np.hypot(o[0] - ex, o[1] - ey) > radius * .5]
+    if cluster is not None and sum(
+            1 for o in others if np.hypot(o[0] - hit[0], o[1] - hit[1]) < CLUSTER_GAP * radius) > cluster:
+        return None
+
+    def line(start, direction):
+        stopped, exact = [], []
+        segments = trace_bounces(start, direction, bounds, radius, max_bounces=max_bounces,
+                                 obstacles=others, blocked=stopped, exact=exact, touching=True)
+        potted = _until_pot(exact, table, radius)
+        if potted is not None:
+            segments, exact, stopped = segments[:potted + 1], exact[:potted + 1], []
+        # A ball frozen to this one is hit at once: no leg to draw.
+        segments = [(a, b) for a, b in segments if a != b]
+        return segments, exact, (stopped[0] if stopped else None)
+
+    knocked = line((hit[0], hit[1]), (nx, ny)) if dot >= KNOCK_MIN_FULL else ([], [], None)
+    tx, ty = ux - dot * nx, uy - dot * ny
+    deflected = (line((ex, ey), (tx, ty)) if deflect and np.hypot(tx, ty) > KNOCK_MIN_CUT
+                 else ([], [], None))
+    return (*knocked, *deflected, others)
 
 
 def knock_on(path, blockers, obstacles, bounds, radius: float, max_bounces: int):
     """(hit ball's path, moving ball's path after the hit) when ``path``
-    ends against one of ``blockers``; ([], []) otherwise.
+    ends against one of ``blockers``; ([], []) otherwise (``_strike``)."""
+    hit = _strike(_legs(path), blockers, obstacles, bounds, radius, max_bounces)
+    return (hit[0], hit[3]) if hit is not None else ([], [])
 
-    Same equal-mass, no-spin rule as the main shot: the hit ball leaves
-    along the line of centres, the moving ball along the tangent (nothing
-    when the hit is nearly full, as the moving ball then stops).
+
+def knock_chain(paths, blockers, obstacles, bounds, radius: float, exact=None):
+    """The balls the moving balls run into, CHAIN_HITS hits deep.
+
+    ``paths`` are the paths after the first contact ([object, cue]; an
+    empty one where that ball does not move), ``exact`` their unrounded
+    legs if known (``trace_bounces``), ``blockers`` the balls they end
+    against, ``obstacles`` every ball still on its spot. Returns (knock,
+    deflect, chain): ``knock`` and ``deflect`` hold one entry per path
+    (empty where it is not blocked): where the ball it runs into goes, and
+    where the moving ball goes after that hit. ``chain`` holds the paths of
+    the balls those lines run into in turn (the second hit, reached within
+    CHAIN_REACH_RADII; their own deflections are left out).
     """
-    if not path or not blockers:
-        return [], []
-    travel = sum(float(np.hypot(b[0] - a[0], b[1] - a[1])) for a, b in path)
-    if travel > KNOCK_REACH_RADII * radius:
-        return [], []
-    (sx, sy), (ex, ey) = path[-1]
-    hit = min(blockers, key=lambda b: abs(np.hypot(b[0] - ex, b[1] - ey) - 2 * radius))
-    gap = float(np.hypot(hit[0] - ex, hit[1] - ey))
-    if abs(gap - 2 * radius) > max(2.5, radius * .2):
-        return [], []
-    length = float(np.hypot(ex - sx, ey - sy))
-    if length < 1e-6 or gap < 1e-6:
-        return [], []
-    ux, uy = (ex - sx) / length, (ey - sy) / length
-    nx, ny = (hit[0] - ex) / gap, (hit[1] - ey) / gap
-    if ux * nx + uy * ny <= 0:
-        return [], []
-    # The hit ball and the moving ball's old spot are not obstacles.
-    others = [o for o in obstacles if (o[0], o[1]) != (hit[0], hit[1])
-              and np.hypot(o[0] - ex, o[1] - ey) > radius * .5]
-    knocked = trace_bounces((hit[0], hit[1]), (nx, ny), bounds, radius, max_bounces=max_bounces,
-                            obstacles=others)
-    dot = ux * nx + uy * ny
-    tx, ty = ux - dot * nx, uy - dot * ny
-    deflected = (trace_bounces((ex, ey), (tx, ty), bounds, radius, max_bounces=max_bounces, obstacles=others)
-                 if np.hypot(tx, ty) > KNOCK_MIN_CUT else [])
-    return knocked, deflected
+    knock, deflect, chain = [], [], []
+    for i, path in enumerate(paths):
+        legs = exact[i] if exact is not None and exact[i] else _legs(path)
+        first = _strike(legs, blockers, obstacles, bounds, radius, CHAIN_BOUNCES[0], cushions=CHAIN_CUSHIONS,
+                        cluster=KNOCK_CLUSTER)
+        if first is None:
+            knock.append([])
+            deflect.append([])
+            continue
+        knocked, knocked_legs, knocked_stop, deflected, deflected_legs, deflected_stop, others = first
+        knock.append(knocked)
+        deflect.append(deflected)
+        if CHAIN_HITS < 2:
+            continue
+        for line_legs, stop in ((knocked_legs, knocked_stop), (deflected_legs, deflected_stop)):
+            if stop is None:
+                continue
+            second = _strike(line_legs, [stop], others, bounds, radius, CHAIN_BOUNCES[1],
+                             deflect=False, reach=CHAIN_REACH_RADII, cluster=CHAIN_CLUSTER,
+                             min_full=CHAIN_MIN_FULL)
+            if second is not None and second[0]:
+                chain.append(second[0])
+    return knock, deflect, chain
 
 
 def collision_paths(cue: tuple[int, int, int], target: tuple[int, int, int],
@@ -1505,7 +1663,7 @@ def collision_paths(cue: tuple[int, int, int], target: tuple[int, int, int],
                     contact: tuple[float, float] | None = None, radius: float | None = None,
                     obstacles=None, object_dir: tuple[float, float] | None = None,
                     cue_dir: tuple[float, float] | None = None, blocked: list | None = None,
-                    max_bounces: int = 1):
+                    max_bounces: int = 1, exact: dict | None = None):
     """Shared equal-mass, no-spin collision model used by live guide and simulator.
 
     ``radius`` is one shared ball radius (all pool balls are the same size; the
@@ -1514,7 +1672,8 @@ def collision_paths(cue: tuple[int, int, int], target: tuple[int, int, int],
     ``object_dir``/``cue_dir`` override the physics directions when the game's
     own white object/deflection lines were read from the frame.
     ``max_bounces`` is how many cushion bounces each path follows (the live
-    guide uses ``PATH_BOUNCES``; the simulator keeps one).
+    guide uses ``PATH_BOUNCES``; the simulator keeps one). ``exact`` (a dict)
+    gets the object and cue paths' unrounded legs (``trace_bounces``).
     """
     cx, cy, cr = cue
     bx, by, br = target
@@ -1542,13 +1701,19 @@ def collision_paths(cue: tuple[int, int, int], target: tuple[int, int, int],
     cue_after = cue_dir or physics_cue
     bounds = (left+ball_r, top+ball_r, left+width-ball_r, top+height-ball_r)
     approach = [((int(round(cx)), int(round(cy))), (int(round(contact[0])), int(round(contact[1]))))]
+    # The struck ball has left its spot (its centre may have been snapped
+    # onto the game's object line, a pixel or two from its detection: a
+    # path coming back over that spot ended against the struck ball itself).
     others = [(ox, oy, orr) for ox, oy, orr in obstacles or ()
-              if (ox, oy) != (bx, by) and np.hypot(ox-cx, oy-cy) > ball_r * .5]
+              if np.hypot(ox-bx, oy-by) > ball_r * .5 and np.hypot(ox-cx, oy-cy) > ball_r * .5]
+    legs = {"object": [], "cue": []}
     object_path = trace_bounces((bx, by), obj, bounds, ball_r, max_bounces=max_bounces,
-                                obstacles=others, blocked=blocked)
+                                obstacles=others, blocked=blocked, exact=legs["object"])
     cue_path = (trace_bounces(contact, cue_after, bounds, ball_r, max_bounces=max_bounces,
-                              obstacles=others, blocked=blocked)
+                              obstacles=others, blocked=blocked, exact=legs["cue"])
                 if np.hypot(*physics_cue) > .12 else [])
+    if exact is not None:
+        exact.update(legs)
     return approach, cue_path, object_path, (int(bx), int(by), int(br))
 
 
@@ -1841,7 +2006,7 @@ def _predict_paths(roi: np.ndarray, table: tuple[int, int, int, int],
     left, top, width, height = table
     empty = {"aim": [], "cue": [], "object": [], "target": None, "ghost": None, "blockers": [],
              "aim_dir": None, "object_dir": None, "cue_dir": None, "pot": None, "pot_pocket": None,
-             "knock": [], "deflect": []}
+             "knock": [], "deflect": [], "chain": []}
     cue_local = (cue[0] - left, cue[1] - top, cue[2])
     balls_local = [(bx-left, by-top, br, kind) for bx, by, br, kind in balls]
     cx, cy, cr = cue
@@ -2069,11 +2234,18 @@ def _predict_paths(roi: np.ndarray, table: tuple[int, int, int, int],
             bounds = (left + ball_r, top + ball_r, left + width - ball_r, top + height - ball_r)
             blockers: list = []
             # The bounce at the reticle is the first of PATH_BOUNCES.
+            rebound_legs: list = []
             rebound = trace_bounces((gx, gy), (rx, ry), bounds, ball_r, max_bounces=PATH_BOUNCES - 1,
-                                    obstacles=obstacles, blocked=blockers) if (rx, ry) != (ux, uy) else []
+                                    obstacles=obstacles, blocked=blockers,
+                                    exact=rebound_legs) if (rx, ry) != (ux, uy) else []
+            # A ball the rebound runs into is the first ball hit: where it
+            # goes, as for the cue path after a struck ball.
+            knock, deflect, chain = knock_chain(([], rebound), blockers, obstacles, bounds, ball_r,
+                                                exact=([], rebound_legs))
             return {**empty, "aim": [((cx, cy), ghost_int[:2])], "cue": rebound, "ghost": ghost_int,
                     "blockers": blockers, "aim_dir": (ux, uy),
                     "cue_dir": (rx, ry) if rebound else None,
+                    "knock": knock, "deflect": deflect, "chain": chain,
                     "note": f"Aim ray matched at {angle:.1f}° · cue ball rebounds off the cushion"}
     if selected is None:
         selected = _select_target_on_ray(roi, table, balls, cue, direction, ball_r)
@@ -2142,9 +2314,10 @@ def _predict_paths(roi: np.ndarray, table: tuple[int, int, int, int],
     # Draw the cue path along final_cue too: collision_paths' own physics
     # uses the raw Hough centre, which is several degrees off the game's
     # object line (synthetic seed 11: 7 deg).
+    legs: dict = {}
     approach, cue_path, object_path, target = collision_paths(
         cue, selected, direction, table, contact=contact, radius=ball_r, obstacles=obstacles,
-        object_dir=obj_dir, cue_dir=final_cue, blocked=blockers, max_bounces=PATH_BOUNCES)
+        object_dir=obj_dir, cue_dir=final_cue, blocked=blockers, max_bounces=PATH_BOUNCES, exact=legs)
     sources = ["ghost ball" if ghost_frame else "ray only"]
     if object_line is not None:
         sources.append("game object line")
@@ -2158,19 +2331,16 @@ def _predict_paths(roi: np.ndarray, table: tuple[int, int, int, int],
         on = float(np.hypot(ox, oy))
         obj_dir = (ox / on, oy / on) if on > 1e-6 else None
     pot, pot_pocket = pocket_outcome(object_path, table, ball_r)
-    # One level through a ball in the way of either path. The struck ball
-    # has left its spot, so it is no obstacle any more.
+    # Through the balls in the way of either path (``knock_chain``). The
+    # struck ball has left its spot, so it is no obstacle any more.
     bounds = (left + ball_r, top + ball_r, left + width - ball_r, top + height - ball_r)
     moving_free = [o for o in obstacles if np.hypot(o[0] - selected[0], o[1] - selected[1]) > ball_r * .5]
-    knock, deflect = [], []
-    for path in (object_path, cue_path):
-        hit_path, after = knock_on(path, blockers, moving_free, bounds, ball_r, PATH_BOUNCES - 1)
-        knock.append(hit_path)
-        deflect.append(after)
+    knock, deflect, chain = knock_chain((object_path, cue_path), blockers, moving_free, bounds, ball_r,
+                                        exact=(legs.get("object"), legs.get("cue")))
     return {"aim": approach, "cue": cue_path, "object": object_path, "target": target,
             "ghost": ghost_int, "blockers": blockers, "aim_dir": (ux, uy),
             "object_dir": obj_dir, "cue_dir": final_cue, "pot": pot, "pot_pocket": pot_pocket,
-            "knock": knock, "deflect": deflect,
+            "knock": knock, "deflect": deflect, "chain": chain,
             "note": f"Aim ray matched · target ({bx},{by}) at {angle:.1f}° · "
                     f"{' + '.join(sources)} · paths are estimates"}
 
@@ -5553,6 +5723,7 @@ def detect(frame: np.ndarray) -> Detection:
                          aim_dir=shot["aim_dir"], object_dir=shot["object_dir"], cue_dir=shot["cue_dir"],
                          pot=shot["pot"], pot_pocket=shot["pot_pocket"], stick_pull=shot["stick_pull"],
                          knock_paths=shot["knock"], deflect_paths=shot["deflect"],
+                         chain_paths=shot["chain"],
                          note=f"{shot['note']} · {len(balls)} ball candidates")
     return Detection(table=table, balls=uniform_ball_size(balls), power_slider=slider,
                      power_percent=read_power_slider(frame, slider),

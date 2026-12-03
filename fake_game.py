@@ -143,6 +143,52 @@ def truth_knock(start, direction, table, radius, balls=(), bounces=3):
     return hit, (nx, ny), ((tx / t, ty / t) if t > .12 else None), 2 * radius - across
 
 
+def truth_chain(start, direction, table, radius, balls=(), bounces=(3, 2, 1), hits=2, min_cut=.25):
+    """Exact chain of knock-ons for a ball sent from ``start`` along
+    ``direction``, ``hits`` balls deep (the rule of ``detector.knock_chain``,
+    solved with ``truth_path``). ``bounces`` are the cushion bounces of the
+    first path and of the lines after the first and second hit.
+
+    Returns one dict per ball hit: ``level`` (1 the first hit), ``ball``
+    (its spot), ``dir`` (the direction it leaves in), ``contact`` (the
+    moving ball's centre at the hit), ``travel`` (px the moving ball covered
+    on its own line), ``margin`` (px: the smallest, along the chain, of how
+    far the line of travel is from just missing the ball it hits) and
+    ``deflected``: True when the moving ball was itself deflected off an
+    earlier hit. After the first hit the moving ball's deflection is followed
+    too, when the hit is at least ``min_cut`` (sine of the cut) from full;
+    after the second only the hit ball."""
+    found = []
+
+    def follow(s, d, still, level, margin, deflected):
+        points, stop = truth_path(s, d, table, radius, bounces=bounces[level], balls=still)
+        if stop != "ball" or len(points) < 2:
+            return
+        (sx, sy), (ex, ey) = points[-2], points[-1]
+        hit = min(still, key=lambda b: abs(np.hypot(b[0] - ex, b[1] - ey) - 2 * radius))
+        length = float(np.hypot(ex - sx, ey - sy))
+        ux, uy = (ex - sx) / length, (ey - sy) / length
+        nx, ny = hit[0] - ex, hit[1] - ey
+        n = float(np.hypot(nx, ny))
+        nx, ny = nx / n, ny / n
+        across = abs((hit[0] - sx) * uy - (hit[1] - sy) * ux)
+        margin = min(margin, 2 * radius - across)
+        travel = sum(float(np.hypot(b[0] - a[0], b[1] - a[1])) for a, b in zip(points, points[1:]))
+        found.append({"level": level + 1, "ball": tuple(hit), "dir": (nx, ny), "contact": (ex, ey),
+                      "travel": travel, "margin": float(margin), "deflected": deflected})
+        if level + 1 >= hits:
+            return
+        rest = [b for b in still if tuple(b) != tuple(hit)]
+        follow(hit, (nx, ny), rest, level + 1, margin, deflected)
+        dot = ux * nx + uy * ny
+        tx, ty = ux - dot * nx, uy - dot * ny
+        if level == 0 and np.hypot(tx, ty) > min_cut:
+            follow((ex, ey), (tx, ty), rest, level + 1, margin, True)
+
+    follow(start, direction, [tuple(b) for b in balls], 0, float("inf"), False)
+    return found
+
+
 def truth_pot(start, direction, table, radius, balls=(), bounces=3):
     """Exact pot decision for a ball sent from ``start`` along ``direction``.
 
