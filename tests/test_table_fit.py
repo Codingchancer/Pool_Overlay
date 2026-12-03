@@ -22,7 +22,13 @@ import numpy as np
 import detector
 import fake_game as fg
 
-REAL_LIT = Path(__file__).resolve().parents[1] / "outputs/bad/lit-pockets/frame.png"
+ROOT = Path(__file__).resolve().parents[1]
+REAL_LIT = ROOT / "outputs/bad/lit-pockets/frame.png"
+# The guide's own area on the real blue table with navy rails (what the live
+# app analysed: the table plus the guide's 6% margin), and a whole screen of
+# the same table with gold rails.
+REAL_BLUE_AREA = ROOT / "outputs/bad/blue-live/cleaned.png"
+REAL_GOLD = ROOT / "outputs/bad/gold-rails/screen_2560.png"
 # The guide's table border as capture.py draws it: QColor(60, 255, 180, 110), 2 px.
 BORDER_BGR = np.array([180, 255, 60], np.float32)
 BORDER_ALPHA = 110 / 255
@@ -43,6 +49,25 @@ def draw_border(frame, table):
     cv2.rectangle(layer, (x, y), (x + w, y + h), 255, 2)
     a = layer.astype(np.float32)[:, :, None] / 255 * BORDER_ALPHA
     frame[:] = (frame.astype(np.float32) * (1 - a) + BORDER_BGR * a).round().astype(np.uint8)
+
+
+def guide_area_with_navy_rails(seed, cloth, value):
+    """A frame cropped to the table plus the guide's 6% margin, its rails
+    painted dark navy (brightness ``value``) right up to the pockets' black
+    cores, as on the real blue table. Returns (crop, table in the crop)."""
+    frame, truth = fg.render(fg.random_scene(seed, "scatter", cloth))
+    x, y, w, h = truth.table
+    span = w / (1 - 2 * fg.POCKET_TO_CUSHION)
+    rail, cushion = span * .062, span * .02
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    yy, xx = np.mgrid[0:frame.shape[0], 0:frame.shape[1]]
+    in_rail = (xx >= x - rail) & (xx <= x + w + rail) & (yy >= y - rail) & (yy <= y + h + rail)
+    in_cushion = (xx >= x - cushion) & (xx <= x + w + cushion) & (yy >= y - cushion) & (yy <= y + h + cushion)
+    frame[in_rail & ~in_cushion & (hsv[:, :, 2] > 20)] = np.array(fg._hsv_bgr(112, 190, value)).round()
+    m = round(w * .06)
+    x0, y0 = int(round(x)) - m, int(round(y)) - m
+    crop = np.ascontiguousarray(frame[y0:int(round(y + h)) + m, x0:int(round(x + w)) + m])
+    return crop, (x - x0, y - y0, w, h)
 
 
 def scene_against_cushion(seed, cloth, side):
@@ -126,6 +151,46 @@ class GuideBorderTests(unittest.TestCase):
         line = np.array([44, 44, 45, 46, 44, 45, 72, 107, 75, 48, 47, 46, 44, 44, 43, 43, 42], float)
         self.assertTrue(detector._edge_is_step(nose, 8, 11))
         self.assertFalse(detector._edge_is_step(line, 7, 8))
+
+
+class GuideAreaTests(unittest.TestCase):
+    """The live app looks only at the guide's own area. Its middle is the
+    cloth's bright centre, so the pocket-darkness limit comes out high, and
+    dark navy rails joined the pockets: no pocket fit, and the cloth-colour
+    fallback gave the wrong table on the real frame (no aim, no guide)."""
+
+    def test_dark_rails_touching_the_pockets(self):
+        for cloth in ("blue", "green", "red", "navy"):
+            for seed in (0, 1):
+                for value in (30, 38):
+                    crop, truth = guide_area_with_navy_rails(seed, cloth, value)
+                    with self.subTest(cloth=cloth, seed=seed, rails=value):
+                        found = detector.table_from_pockets(crop)
+                        self.assertIsNotNone(found)
+                        self.assertLessEqual(error(found, truth), 2.0, f"{found} vs {truth}")
+
+
+def check_corners(case, found, want, px=3):
+    """``found`` (x, y, w, h) has its corners within ``px`` of ``want`` (x0, y0, x1, y1)."""
+    case.assertIsNotNone(found)
+    x, y, w, h = found
+    for got, expected in zip((x, y, x + w, y + h), want):
+        case.assertLessEqual(abs(got - expected), px, found)
+
+
+class RealGuideAreaTests(unittest.TestCase):
+    @unittest.skipUnless(REAL_BLUE_AREA.exists(), "real screenshot not present")
+    def test_blue_table_with_navy_rails(self):
+        """The frame the live app analysed when no guide was drawn."""
+        frame = cv2.imread(str(REAL_BLUE_AREA))
+        check_corners(self, detector.find_table_bounds(frame), (91, 91, 1606, 850))
+
+    @unittest.skipUnless(REAL_GOLD.exists(), "real screenshot not present")
+    def test_blue_table_with_gold_rails(self):
+        """The guide's area cut from a whole screen of the gold-railed table."""
+        screen = cv2.imread(str(REAL_GOLD))
+        frame = np.ascontiguousarray(screen[289:1231, 431:2129])
+        check_corners(self, detector.find_table_bounds(frame), (91, 91, 1607, 851))
 
 
 @unittest.skipUnless(REAL_LIT.exists(), "real screenshot not present")

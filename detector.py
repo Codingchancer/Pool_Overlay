@@ -2509,11 +2509,6 @@ def table_from_pockets(frame: np.ndarray) -> tuple[int, int, int, int] | None:
     # Pockets are darker than the cloth's darkest part (its rails): on a dark
     # cloth (navy, dark green, black) a fixed limit would swallow the cloth.
     limit = min(POCKET_DARKNESS, max(GREY_POCKET_DARKNESS, .6 * model["v_low"]))
-    dark = (hsv[:, :, 2] < limit).astype(np.uint8)
-    # Cut thin dark lines (the neon table's rail bands, outlines) away from
-    # the pockets, which they would otherwise join into long blobs. Pockets
-    # are far wider than this kernel.
-    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
     hue = cloth_hue(hsv, step=4)
     # Next to a pocket: the measured cloth colour, or (on a coloured cloth)
     # its hue band, which also covers cushions of the same hue (neon table).
@@ -2521,6 +2516,38 @@ def table_from_pockets(frame: np.ndarray) -> tuple[int, int, int, int] | None:
     if not grey:
         felt_like |= hue_near(hsv[:, :, 0], hue, 23, 27) & (hsv[:, :, 1] >= 45) & (hsv[:, :, 2] >= 65)
     felt_like = felt_like.astype(np.uint8)
+    # The cloth's darkest part is measured in the middle of the picture. In
+    # the guide's own area (the table and a small margin) that middle is the
+    # cloth's bright centre, the limit comes out high, and on a table with
+    # dark navy rails (the blue gold-rail table: limit 41, rails 30-40) each
+    # corner pocket joins the rail round it into one ragged blob the pocket
+    # test drops; the cloth-colour fallback then fitted a table a third too
+    # small. Pocket mouths are near-black (that table fits from 30 down to
+    # 10), so when no pockets are found a stricter limit is tried. A fit
+    # found at the first limit is never changed.
+    for attempt in (limit, limit * POCKET_RETRY[0], limit * POCKET_RETRY[1]):
+        if attempt < GREY_POCKET_DARKNESS and attempt != limit:
+            break
+        table = _pocket_table(frame, hsv, model, felt_like, attempt)
+        if table is not None:
+            return table
+    return None
+
+
+# Stricter pocket limits tried in turn (shares of the first) when the first
+# finds no pockets: the guide's area of the real blue gold-rail table fits at
+# two thirds.
+POCKET_RETRY = (2 / 3, 1 / 3)
+
+
+def _pocket_table(frame: np.ndarray, hsv: np.ndarray, model: dict, felt_like: np.ndarray,
+                  limit: float) -> tuple[int, int, int, int] | None:
+    """The table from its corner pockets with pixels darker than ``limit``, or None."""
+    dark = (hsv[:, :, 2] < limit).astype(np.uint8)
+    # Cut thin dark lines (the neon table's rail bands, outlines) away from
+    # the pockets, which they would otherwise join into long blobs. Pockets
+    # are far wider than this kernel.
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
     count, labels, stats, centres = cv2.connectedComponentsWithStats(dark, connectivity=8)
     blobs = []
     # Every dark blob near the cloth, wide ones too: middle pockets, which the

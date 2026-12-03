@@ -85,7 +85,11 @@ class Model(unittest.TestCase):
     def test_real_frames(self):
         """Held-out real screenshots (public set, scenes never trained on):
         with the switch on, the first 30 frames' balls are found (main:
-        288 of 305, 7 false; network: 298, 1 false)."""
+        288 of 305, 7 false; network: 303, 4 false). The 4 are real balls
+        frame 0085's labels leave out (the green, the black 8 and the yellow
+        at the top cushion, the red at the left one): once that starry
+        table's pockets were found, its table was no longer fitted a third
+        too small, and they lie inside it."""
         import json
         import train_ball_net as tbn
         frames = json.loads((tbn.DATA / "real-8bd-scenes-test" / "frames.json").read_text())[:30]
@@ -101,7 +105,8 @@ class Model(unittest.TestCase):
             cv2.setNumThreads(threads)
         total, hit, false = (sum(r[i] for r in res) for i in range(3))
         self.assertGreaterEqual(hit, total - 10)
-        self.assertLessEqual(false, 3)
+        unlabelled = 4
+        self.assertLessEqual(false, unlabelled + 3)
 
     def test_off_by_default(self):
         import detector
