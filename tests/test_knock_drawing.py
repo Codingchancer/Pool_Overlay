@@ -52,6 +52,15 @@ def blocked_shot():
     raise unittest.SkipTest("no synthetic shot with a blocked object path")
 
 
+def assert_paths_close(test, got, want, px=2.0):
+    """Same paths (each a list of segments, in a list) to within ``px``."""
+    test.assertEqual([len(p or []) for p in got or []], [len(p or []) for p in want or []])
+    for path_a, path_b in zip(got or [], want or []):
+        for (a0, a1), (b0, b1) in zip(path_a or [], path_b or []):
+            for p, q in ((a0, b0), (a1, b1)):
+                test.assertLessEqual(float(np.hypot(p[0] - q[0], p[1] - q[1])), px, (got, want))
+
+
 class KnockDrawingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -90,7 +99,11 @@ class KnockDrawingTests(unittest.TestCase):
         # (The target's Hough radius can differ by a pixel after any guide
         # cycle, with or without these lines; its centre must not move.)
         self.assertEqual(again.target[:2], self.detection.target[:2])
-        self.assertEqual(again.knock_paths, self.detection.knock_paths)
+        # The object line read through the cycle can turn ~0.15 deg (the
+        # guide is un-blended to within 2 levels), which can move the far
+        # end of a knock line by a pixel; the guide stabilizer holds the
+        # drawing through that (0.3 deg).
+        assert_paths_close(self, again.knock_paths, self.detection.knock_paths)
 
     def test_bounce_setting_limits_the_drawn_paths_to_one_segment(self):
         from dataclasses import replace

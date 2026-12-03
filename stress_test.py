@@ -75,8 +75,16 @@ def bounce_check(segments, direction, truth, balls, true_start=None, true_dir=No
     drawn = [end for _, end in segments[:-1]]  # ends of all but the last segment are bounces
     if not drawn:
         return None
-    exact, _ = fg.truth_path(segments[0][0], direction, truth.table, truth.radius,
-                             bounces=len(segments) + 1)
+    exact, stop = fg.truth_path(segments[0][0], direction, truth.table, truth.radius,
+                                bounces=len(segments) + 1)
+    if stop == "pocket":
+        # The exact trace drops the ball at a cushion point beside a pocket
+        # (within two radii of it) where the drawn path bounced on: past
+        # there it has nothing to compare. That call sits on a pixel (the
+        # detector's radius is a whole pixel: 15 against 15.86 put the rail
+        # point 31 px from the corner, the limit at 30 vs 31.7); the pot
+        # call is checked on its own.
+        drawn = drawn[:len(exact) - 1]
     mech = max(_to_polyline(p, exact) for p in drawn)
     true_deg = None
     if true_start is not None and true_dir is not None:

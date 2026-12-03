@@ -29,6 +29,15 @@ TABLE = ((WIDTH - TW) / 2, (HEIGHT - TW / 2) / 2, TW, TW / 2)
 R = TW * .01545
 
 
+def assert_paths_close(test, got, want, px=2.0):
+    """Same paths (each a list of segments, in a list) to within ``px``."""
+    test.assertEqual([len(p or []) for p in got or []], [len(p or []) for p in want or []])
+    for path_a, path_b in zip(got or [], want or []):
+        for (a0, a1), (b0, b1) in zip(path_a or [], path_b or []):
+            for p, q in ((a0, b0), (a1, b1)):
+                test.assertLessEqual(float(np.hypot(p[0] - q[0], p[1] - q[1])), px, (got, want))
+
+
 def unit(degrees):
     a = np.radians(degrees)
     return float(np.cos(a)), float(np.sin(a))
@@ -310,8 +319,9 @@ class RenderedChainTests(unittest.TestCase):
         cleaned = main.remove_overlay(main.composite_overlay(self.bank_frame, layer), layer)
         again = main.detect(cleaned)
         self.assertEqual(again.target[:2], self.bank_d.target[:2])
-        self.assertEqual(again.knock_paths, self.bank_d.knock_paths)
-        self.assertEqual(again.chain_paths, self.bank_d.chain_paths)
+        # To within a pixel or two (see test_knock_drawing).
+        assert_paths_close(self, again.knock_paths, self.bank_d.knock_paths)
+        assert_paths_close(self, again.chain_paths, self.bank_d.chain_paths)
 
     def test_tracker_passes_the_chain_on(self):
         from tracking import ShotTracker
