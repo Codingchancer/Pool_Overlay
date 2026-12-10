@@ -21,6 +21,7 @@ Border rules:
 | Task | Area | Who | Branch |
 |---|---|---|---|
 | Chained paths: a path off cushions into another ball shows where that ball goes (up to 2 hits after the first contact) | detector (+ drawing in `capture.py`, `tracking.py` with the user's OK) | Jartartarta | `jartartarta/chained-paths` |
+| Shot recommender, step 1: straight pots on the user's balls ranked by their aim window, drawn on request (practice; two-player needs the HUD reader and ball identity, steps 2-3) | detector (+ drawing in `capture.py`, `overlay.py` with the user's OK) | Jartartarta | `jartartarta/shot-finder` |
 
 ## Next — Jartartarta (detector / precision)
 - [ ] **Black 8 leftovers:** an 8 frozen beside other balls or the cushion whose highlight's bright piece joins theirs (14 of 250 synthetic black frames); with the old flat look (badge up) the badge can be read as the highlight (8 placed ~0.6 radii off); a ghost ring drawn red (a foul shot) can pass for a highlight on a black table when no ghost is found. Check on a live black table.
