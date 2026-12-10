@@ -1,6 +1,8 @@
 """The live overlay: transparent guide window, control panel, cue tracking and background analysis."""
 from __future__ import annotations
 
+import dataclasses
+
 import ctypes
 import os
 import sys
@@ -21,6 +23,7 @@ from capture import (GUIDE_COLOURS, GUIDE_THICKNESS, PAINT_SETTLE, DEFAULT_STYLE
                      load_guide_style, logical_to_physical, paint_guide, physical_to_logical, remove_overlay,
                      render_guide_layer, save_guide_style, shown_layer)
 from detector import Detection, find_table_bounds
+from shot_finder import ShotAdvisor
 from tracking import ShotTracker, change_thumbnail, screen_changed  # noqa: F401 (re-exported)
 from window_capture import WindowCapture, find_mirror_window, window_picture, window_under
 from analysis_process import AnalysisProcess
@@ -743,6 +746,14 @@ class Control(QMainWindow):
         self.style_button.setToolTip("Line colours, thickness and length. Saved for the next start.")
         self.style_button.clicked.connect(self.open_guide_settings)
         self.style_window = None
+        # Shot recommendations: off at every start, switched on by the player.
+        # Step 1 knows no groups yet (every ball but the 8 counts), so it is
+        # meant for practice; two-player games need the HUD reader first.
+        self.recommend = QCheckBox("Recommend shots (practice)")
+        self.recommend.setToolTip("Draws the best straight pots, numbered, with the chance they go in. Every ball "
+                                  "but the 8 counts (practice). Line the game's aim up on one: it turns green.")
+        self.recommend.toggled.connect(self._recommend_toggled)
+        self.advisor = ShotAdvisor()
         self.toggle.clicked.connect(self.toggle_guide)
         self.adjust.clicked.connect(self.toggle_adjust)
         self.fit.clicked.connect(self.fit_table)
@@ -753,7 +764,7 @@ class Control(QMainWindow):
         layout.addWidget(self.screenshot_test)
         layout.addWidget(self.synthetic)
         tools = QHBoxLayout(); tools.addWidget(self.redetect); tools.addWidget(self.style_button)
-        layout.addLayout(tools); layout.addWidget(self.label)
+        layout.addLayout(tools); layout.addWidget(self.recommend); layout.addWidget(self.label)
         note = QLabel("Visual estimates only. No gameplay inputs are sent.")
         note.setStyleSheet("color:#667085")
         layout.addWidget(note)
@@ -1155,6 +1166,10 @@ class Control(QMainWindow):
             if self._stabilized_rect is not None:
                 self.tracker = ShotTracker()
             self._stabilized_rect = geometry.getRect()
+        if self.recommend.isChecked() and GuideStabilizer.has_shot(detection):
+            # Only while the aim line shows: the balls are still and it is a
+            # turn (worked out again only when the balls moved).
+            detection.recommendations = self.advisor.update(detection)
         shown = self.stabilizer.update(detection)
         # Analysed frames in the last second, shown so the speed is visible.
         now = time.monotonic()
@@ -1165,6 +1180,14 @@ class Control(QMainWindow):
             self.overlay.detection = shown
             # Paint now rather than later, so the next capture's plan already
             # knows this drawing (the screen may show it by then).
+            self.overlay.repaint()
+
+    def _recommend_toggled(self, on: bool):
+        """Show or hide the recommendations from the next frame on."""
+        self.advisor.reset()
+        self.stabilizer.reset()
+        if not on and getattr(self.overlay.detection, "recommendations", None):
+            self.overlay.detection = dataclasses.replace(self.overlay.detection, recommendations=None)
             self.overlay.repaint()
 
     def _analysis_failed(self, message: str):

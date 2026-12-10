@@ -71,6 +71,12 @@ class Detection:
     # evenly along the slot, still has to be checked on real frames.
     power_slider: tuple[int, int, int, int] | None = None
     power_percent: float | None = None
+    # The black 8 among ``balls`` (x, y, r): the darkest colourless ball
+    # (``find_eight``), or None when no ball is that dark.
+    eight: tuple[int, int, int] | None = None
+    # Shots worth taking (``shot_finder.Recommendation``), best first: filled
+    # in by the overlay when the player asks for them, never by ``detect``.
+    recommendations: list | None = None
     note: str = "Guide is off"
 
 
@@ -5139,6 +5145,41 @@ def read_power_slider(frame: np.ndarray, slider: tuple[int, int, int, int] | Non
     return float(np.clip((shaft - SLIDER_REST) / (SLIDER_END - SLIDER_REST), 0.0, 1.0)) * 100
 
 
+# The black 8: the median colour of its coloured part (white badge left out)
+# no lighter than EIGHT_MAX_L (OpenCV Lab, 0-255) and no more coloured than
+# EIGHT_MAX_CHROMA. Real 8s 1-19 and chroma 2 or less (own and public
+# screenshots), synthetic 24-27; the darkest other balls (maroon 7/15) 38-68
+# with chroma 21 or more.
+EIGHT_MAX_L = 45.0
+EIGHT_MAX_CHROMA = 12.0
+
+
+def find_eight(frame: np.ndarray, balls) -> tuple[int, int, int] | None:
+    """The 8 among ``balls`` (x, y, r, kind): the darkest colourless one."""
+    best = None
+    h, w = frame.shape[:2]
+    for bx, by, br, kind in balls or []:
+        if kind == "cue":
+            continue
+        reach = int(np.ceil(br)) + 1
+        x0, x1 = max(0, int(bx) - reach), min(w, int(bx) + reach + 1)
+        y0, y1 = max(0, int(by) - reach), min(h, int(by) + reach + 1)
+        patch = frame[y0:y1, x0:x1]
+        if patch.size == 0:
+            continue
+        lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        inner = (np.hypot(xx - bx, yy - by) <= br * .9).reshape(-1)
+        chroma = np.hypot(lab[:, 1] - 128, lab[:, 2] - 128)
+        part = inner & ~((lab[:, 0] > 140) & (chroma < 25))
+        if part.sum() < 5:
+            continue
+        light, colour = float(np.median(lab[part, 0])), float(np.median(chroma[part]))
+        if light <= EIGHT_MAX_L and colour <= EIGHT_MAX_CHROMA and (best is None or light < best[0]):
+            best = (light, (int(bx), int(by), int(br)))
+    return best[1] if best else None
+
+
 def detect(frame: np.ndarray) -> Detection:
     """Find the Miniclip felt, ball centers, and current game aim ray."""
     h, w = frame.shape[:2]
@@ -5553,7 +5594,9 @@ def detect(frame: np.ndarray) -> Detection:
                          aim_dir=shot["aim_dir"], object_dir=shot["object_dir"], cue_dir=shot["cue_dir"],
                          pot=shot["pot"], pot_pocket=shot["pot_pocket"], stick_pull=shot["stick_pull"],
                          knock_paths=shot["knock"], deflect_paths=shot["deflect"],
+                         eight=find_eight(frame, balls),
                          note=f"{shot['note']} · {len(balls)} ball candidates")
-    return Detection(table=table, balls=uniform_ball_size(balls), power_slider=slider,
+    balls = uniform_ball_size(balls)
+    return Detection(table=table, balls=balls, power_slider=slider, eight=find_eight(frame, balls),
                      power_percent=read_power_slider(frame, slider),
                      note="Table found · cue ball not confidently identified")
