@@ -37,6 +37,13 @@ GUIDE_COLOURS = {
     "blue": (70, 120, 255),
     "purple": (170, 90, 255),
 }
+# Recommended shots (``shot_finder``): purple, green once the game's own aim
+# lies on one. The best is drawn at RECOMMEND_ALPHA_BEST of the guide's
+# opacity, the others fainter.
+RECOMMEND_COLOUR = GUIDE_COLOURS["purple"]
+RECOMMEND_ON_COLOUR = GUIDE_COLOURS["green"]
+RECOMMEND_ALPHA_BEST = .8
+RECOMMEND_ALPHA_OTHER = .45
 GUIDE_THICKNESS = {"Thin": .75, "Normal": 1.0, "Thick": 1.5, "Extra thick": 2.0}
 
 
@@ -188,6 +195,44 @@ def paint_guide(p: QPainter, d: Detection, width: int, height: int, adjusting: b
         tx, ty, tr = d.target
         p.setPen(pen(style.colour("object", a), 3 * thick))
         p.drawEllipse(QPointF(tx, ty), tr + 5, tr + 5)
+    paint_recommendations(p, d, ui_scale, thick)
+
+
+def paint_recommendations(p: QPainter, d: Detection, ui_scale: float = 1.0, thick: float = 1.0):
+    """Recommended shots, numbered best first: the ghost spot where the cue
+    ball must touch the ball (a ball-sized ring), the ball's line to the
+    pocket, a faint line from the cue ball, and the chance it goes in. The one
+    the game's aim lies on is green, and the others fade."""
+    shots = getattr(d, "recommendations", None) or []
+    if not shots or d.cue is None:
+        return
+    any_on = any(shot.lined_up for shot in shots)
+    font = QFont("Arial")
+    font.setBold(True)
+    font.setPixelSize(max(12, round(16 * ui_scale)))
+    p.setFont(font)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    cx, cy = d.cue[0], d.cue[1]
+    for rank, shot in reversed(list(enumerate(shots))):
+        share = RECOMMEND_ALPHA_BEST if (shot.lined_up or (rank == 0 and not any_on)) else RECOMMEND_ALPHA_OTHER
+        colour = QColor(*(RECOMMEND_ON_COLOUR if shot.lined_up else RECOMMEND_COLOUR), round(GUIDE_ALPHA * share))
+        faint = QColor(colour)
+        faint.setAlpha(round(GUIDE_ALPHA * share * .5))
+        gx, gy = shot.ghost
+        bx, by, br = shot.ball
+        px, py = shot.pocket
+        p.setPen(QPen(faint, 1.5 * ui_scale * thick, Qt.PenStyle.DotLine))
+        p.drawLine(QPointF(cx, cy), QPointF(gx, gy))
+        p.setPen(QPen(colour, 2.5 * ui_scale * thick, Qt.PenStyle.DashLine))
+        p.drawLine(QPointF(bx, by), QPointF(px, py))
+        p.setPen(QPen(colour, 2 * ui_scale * thick, Qt.PenStyle.DashLine))
+        p.drawEllipse(QPointF(gx, gy), br, br)
+        p.setPen(QPen(colour, 1))
+        label = f"{rank + 1}  {round(100 * shot.chance)}%" + ("  scratch?" if shot.scratch else "")
+        # Beside the ghost, away from the ball it touches.
+        ox, oy = gx - bx, gy - by
+        n = max(1e-6, (ox * ox + oy * oy) ** .5)
+        p.drawText(QPointF(gx + ox / n * br * 1.6 - 8 * ui_scale, gy + oy / n * br * 1.6 + 5 * ui_scale), label)
 
 
 def cushion_contacts(segments, table, radius: float):

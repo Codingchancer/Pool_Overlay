@@ -50,6 +50,16 @@ class ShotTracker:
     # While the last full detection had no power slider (hidden then, e.g.
     # on the opponent's turn), look for it again this often (seconds).
     SLIDER_RETRY_SECONDS = .5
+    # A table found from its pockets is kept when a later full detection
+    # finds one only by the cloth's colour, lying inside it (``_hold_table``:
+    # the cloth-colour fit can take a 2:1 patch of the cloth, the table's
+    # logo, for the table; the guide then jumped onto it for a moment), for
+    # at most this long after the last fit from the pockets.
+    HOLD_TABLE_SECONDS = 30.0
+    # Inside: within this share of the held table's width round it, and
+    # smaller than HOLD_AREA_SHARE of it.
+    HOLD_SLACK = .02
+    HOLD_AREA_SHARE = .8
 
     def __init__(self, full_detect=detect):
         self.full_detect = full_detect
@@ -66,6 +76,9 @@ class ShotTracker:
         # Whether the last tracked frame's aim was read with the hint.
         self.last_was_fast = False
         self.slider_checked_at = 0.0
+        self.pocket_table: tuple[int, int, int, int] | None = None
+        self.pocket_table_at = 0.0
+        self.pocket_shape: tuple | None = None
 
     def detect(self, frame: np.ndarray, now: float | None = None) -> Detection:
         now = time.monotonic() if now is None else now
@@ -78,7 +91,7 @@ class ShotTracker:
         return self._full(frame, now)
 
     def _full(self, frame: np.ndarray, now: float) -> Detection:
-        detection = self.full_detect(frame)
+        detection = self._hold_table(frame, self.full_detect(frame), now)
         self.last_was_full = True
         self.last_was_fast = False
         self.misses = 0
@@ -89,6 +102,27 @@ class ShotTracker:
         else:
             self.reference = self.base = None
         return detection
+
+    def _hold_table(self, frame: np.ndarray, detection: Detection, now: float) -> Detection:
+        """``detection``, or the frame detected again on the table last found
+        from its pockets when this one's table is a cloth-colour fit inside
+        that one (see ``HOLD_TABLE_SECONDS``)."""
+        source = getattr(detection, "table_source", None)
+        if source == "pockets":
+            self.pocket_table, self.pocket_table_at, self.pocket_shape = detection.table, now, frame.shape
+            return detection
+        held = self.pocket_table
+        if (source != "cloth" or held is None or frame.shape != self.pocket_shape
+                or now - self.pocket_table_at > self.HOLD_TABLE_SECONDS):
+            return detection
+        x, y, w, h = detection.table
+        hx, hy, hw, hh = held
+        slack = hw * self.HOLD_SLACK
+        inside = (x >= hx - slack and y >= hy - slack and x + w <= hx + hw + slack
+                  and y + h <= hy + hh + slack)
+        if not inside or w * h >= self.HOLD_AREA_SHARE * hw * hh:
+            return detection
+        return self.full_detect(frame, table=held)
 
     def _can_track(self, frame: np.ndarray, now: float) -> bool:
         if self.reference is None or frame.shape != self.reference.shape:
@@ -149,7 +183,7 @@ class ShotTracker:
                          pot=shot["pot"], pot_pocket=shot["pot_pocket"], stick_pull=shot["stick_pull"],
                          knock_paths=shot["knock"], deflect_paths=shot["deflect"],
                          chain_paths=shot["chain"],
-                         power_slider=base.power_slider,
+                         power_slider=base.power_slider, eight=base.eight, ball_looks=base.ball_looks,
                          power_percent=read_power_slider(frame, base.power_slider),
                          note=f"{shot['note']} · {len(base.balls)} ball candidates")
 

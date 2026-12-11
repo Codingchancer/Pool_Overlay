@@ -1070,6 +1070,122 @@ def truth_json(truth: Truth) -> str:
     return json.dumps(data)
 
 
+# --- the game's top bar (HUD) -------------------------------------------------
+
+@dataclass
+class HudLook:
+    """What a drawn top bar shows (``draw_hud``): ``mode`` "match" or
+    "practice"; ``turn`` "me" / "them" / None (no timer, both names grey);
+    each player's balls left, packed from the outer end, lowest first (the
+    waiting player's icons dimmed); ``timer``: how much of the active
+    player's green frame is left (0..1)."""
+    mode: str = "match"
+    turn: str | None = "me"
+    mine: tuple = ()
+    theirs: tuple = ()
+    timer: float = .8
+    names: tuple = ("Player", "Rival")
+
+
+_BAR_NAVY = _hsv_bgr(112, 140, 66)
+_SLOT_DARK = _hsv_bgr(112, 90, 28)
+_TIMER_GREEN = _hsv_bgr(60, 230, 220)
+
+
+def _hud_icon(canvas, x, y, r, number, dimmed):
+    """A ball icon as the bar draws it: coloured body (white caps on a
+    stripe), white number circle in the middle; the 8 black."""
+    import hud_reader as hr
+    if number == 8:
+        body = _hsv_bgr(0, 0, 18)
+    else:
+        base = number - 8 if number > 8 else number
+        body = _hsv_bgr(hr.ICON_HUES[base], 210, int(round(250 * hr.ICON_RATIOS[base])))
+    white = _hsv_bgr(0, 0, 250)
+    shade = .42 if dimmed else 1.0
+    fill_disc(canvas, x, y, r * 1.08, _hsv_bgr(112, 60, 150) * shade + _BAR_NAVY * (1 - shade))  # light rim
+    fill_disc(canvas, x, y, r, body * shade + _BAR_NAVY * (1 - shade) * .3)
+    if number > 8:
+        patch = _patch(canvas, x, y, r)
+        if patch is not None:
+            region, xs, ys = patch
+            dy = (ys - y) / r
+            d = np.hypot(xs - x, ys - y) / r
+            caps = ((np.abs(dy) > .52) & (d < 1)).astype(np.float32)
+            _blend(canvas, region, caps, white * shade)
+    fill_disc(canvas, x, y, r * .42, white * shade)
+    text = str(number)
+    scale = r / 28
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, max(1, int(r / 12)))
+    cv2.putText(canvas, text, (int(x - tw / 2), int(y + th / 2)), cv2.FONT_HERSHEY_SIMPLEX, scale,
+                (20 * shade, 20 * shade, 20 * shade), max(1, int(r / 12)), cv2.LINE_AA)
+
+
+def draw_hud(frame: np.ndarray, table, look: HudLook) -> np.ndarray:
+    """Draw the game's top bar above ``table`` (cushion-nose rect) into a
+    uint8 BGR frame, laid out as on the real game (``hud_reader``'s
+    measured layout). Needs ~0.2 table widths of room above the table."""
+    import hud_reader as hr
+    x, y, w, _ = table
+    cx = x + w / 2
+    canvas = frame.astype(np.float32)
+    top = int(max(0, y - .2 * w))
+    bottom = int(y - .045 * w)
+    canvas[top:bottom, int(max(0, cx - .6 * w)):int(min(frame.shape[1], cx + .6 * w))] = _BAR_NAVY
+
+    def box(side, inner, outer, top_, bottom_):
+        xs = sorted((cx + side * inner * w, cx + side * outer * w))
+        return int(xs[0]), int(y - top_ * w), int(xs[1]), int(y - bottom_ * w)
+
+    sides = (-1,) if look.mode == "practice" else (-1, 1)
+    active = {"me": -1, "them": 1}.get(look.turn) if look.mode == "match" else None
+    for side in sides:
+        x0, y0, x1, y1 = box(side, hr.AVATAR_INNER, hr.AVATAR_OUTER, hr.AVATAR_TOP, hr.AVATAR_BOTTOM)
+        cv2.rectangle(canvas, (x0, y0), (x1, y1), tuple(float(v) for v in _hsv_bgr(20, 150, 200)), -1)   # frame
+        pad = int(.008 * w)
+        cv2.rectangle(canvas, (x0 + pad, y0 + pad), (x1 - pad, y1 - pad),
+                      tuple(float(v) for v in _hsv_bgr(150 if side < 0 else 10, 120, 150)), -1)   # picture
+        if side == active and look.timer > 0:
+            # The timer runs down clockwise from the top middle.
+            band = int(.006 * w)
+            mask = np.zeros(canvas.shape[:2], np.uint8)
+            cv2.rectangle(mask, (x0 + pad, y0 + pad), (x1 - pad, y1 - pad), 255, band)
+            ys, xs = np.nonzero(mask)
+            ang = (np.degrees(np.arctan2(xs - (x0 + x1) / 2, -(ys - (y0 + y1) / 2))) % 360) / 360
+            keep = ang <= look.timer
+            canvas[ys[keep], xs[keep]] = _TIMER_GREEN
+        name = look.names[0 if side < 0 else 1]
+        level = 250 if (look.mode == "practice" or side == active) else 105
+        scale = w / 1500 * 1.1
+        (tw, th), _ = cv2.getTextSize(name, cv2.FONT_HERSHEY_SIMPLEX, scale, max(1, int(w / 700)))
+        nx = int(cx - .19 * w - tw) if side < 0 else int(cx + .19 * w)
+        cv2.putText(canvas, name, (nx, int(y - .11 * w)), cv2.FONT_HERSHEY_SIMPLEX, scale,
+                    (level, level, level), max(1, int(w / 700)), cv2.LINE_AA)
+        if look.mode != "match":
+            continue
+        balls = look.mine if side < 0 else look.theirs
+        dimmed = active is not None and side != active
+        r = hr.SLOT_RADIUS * w
+        for k in range(hr.SLOTS):
+            sx = cx + side * (hr.SLOT_OUTER - k * hr.SLOT_STEP) * w
+            sy = y - hr.SLOT_Y * w
+            if k < len(balls):
+                _hud_icon(canvas, sx, sy, r, balls[k], dimmed)
+            else:
+                fill_disc(canvas, sx, sy, r * 1.06, _hsv_bgr(112, 90, 18))
+                fill_disc(canvas, sx, sy, r * .92, _SLOT_DARK)
+    if look.mode == "practice":
+        x0, y0, x1, y1 = box(1, .03, .22, .145, .085)
+        cv2.rectangle(canvas, (x0, y0), (x1, y1), tuple(float(v) for v in _hsv_bgr(14, 220, 245)), -1)
+        cv2.putText(canvas, "Rewind Shot", (x0 + int(.012 * w), int((y0 + y1) / 2 + .008 * w)), cv2.FONT_HERSHEY_SIMPLEX,
+                    w / 1500 * .9, (250, 250, 250), max(1, int(w / 700)), cv2.LINE_AA)
+        x0, y0, x1, y1 = box(1, .245, .36, .145, .085)
+        cv2.rectangle(canvas, (x0, y0), (x1, y1), tuple(float(v) for v in _hsv_bgr(106, 220, 235)), -1)
+        cv2.putText(canvas, "Edit", (x0 + int(.02 * w), int((y0 + y1) / 2 + .008 * w)), cv2.FONT_HERSHEY_SIMPLEX,
+                    w / 1500 * .9, (250, 250, 250), max(1, int(w / 700)), cv2.LINE_AA)
+    return np.clip(canvas, 0, 255).astype(np.uint8)
+
+
 # --- live window for overlay tests ------------------------------------------
 
 def make_table_window(seed: int = 1, interval_ms: int = 2500, truth_path: str | None = None,

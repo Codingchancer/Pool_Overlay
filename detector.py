@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 import ball_net
+from ball_identity import looks_of
 
 # Neural-network ball proposals (``ball_net``, proof of concept; off by
 # default, set POOL_OVERLAY_NN_BALLS): "" off, "add" (its peaks join circle
@@ -77,6 +78,18 @@ class Detection:
     # evenly along the slot, still has to be checked on real frames.
     power_slider: tuple[int, int, int, int] | None = None
     power_percent: float | None = None
+    # The black 8 among ``balls`` (x, y, r): the darkest colourless ball
+    # (``find_eight``), or None when no ball is that dark.
+    eight: tuple[int, int, int] | None = None
+    # Shots worth taking (``shot_finder.Recommendation``), best first: filled
+    # in by the overlay when the player asks for them, never by ``detect``.
+    recommendations: list | None = None
+    # Colour and white of each ball but the cue ball (``ball_identity``), to
+    # tell which number it is once the top bar says which are left.
+    ball_looks: list | None = None
+    # How ``table`` was found: "pockets", "cloth" (the cloth-colour fallback)
+    # or "held" (given to ``detect``, kept from an earlier frame).
+    table_source: str | None = None
     note: str = "Guide is off"
 
 
@@ -2701,18 +2714,53 @@ def table_from_pockets(frame: np.ndarray) -> tuple[int, int, int, int] | None:
         table = _pocket_table(frame, hsv, model, felt_like, attempt)
         if table is not None:
             return table
-    return None
+    # The game can draw a bright ring round every pocket (red on the gold
+    # table, now and then during a game: the guide then jumped onto the
+    # table's logo, the cloth-colour fit's 2:1 box). Only the pocket's core
+    # inside the ring is dark then, too small for a pocket above. Such cores
+    # count only all six together: four corners and both middle pockets.
+    return _pocket_table(frame, hsv, model, felt_like, limit, cored=True)
 
 
 # Stricter pocket limits tried in turn (shares of the first) when the first
 # finds no pockets: the guide's area of the real blue gold-rail table fits at
 # two thirds.
 POCKET_RETRY = (2 / 3, 1 / 3)
+# A pocket's dark core inside a ring the game draws round it (``cored``):
+# its width in shares of the corner pockets' span (the real gold table: .017;
+# a whole pocket is .035 and more), and how far a middle pocket's core may
+# lie off the corners' midpoint along the side (shares of the span) and
+# outside or inside the corners' row (middle pockets sit ~.01 outside).
+CORE_SIZE = (.012, .035)
+CORE_FELT_PAD = 2.5
+CORE_MIDDLE_ALONG = .02
+CORE_MIDDLE_ROW = (.03, .01)
+
+
+def _core_middles(blobs, a, b, c, d, span: float) -> bool:
+    """Both middle pockets' cores between the corner cores a-b (top) and
+    c-d (bottom), each about as large as the corners' (a third to twice:
+    the real gold table's are as large, the synthetic tables' middle pockets
+    are smaller)."""
+    sizes = [p[3] for p in (a, b, c, d)]
+    lo, hi = min(sizes) / 3, max(sizes) * 2
+
+    def found(left, right, outward):
+        mx, my = (left[0] + right[0]) / 2, (left[1] + right[1]) / 2
+        for m in blobs:
+            off = (m[1] - my) * outward
+            if (abs(m[0] - mx) <= CORE_MIDDLE_ALONG * span and lo <= m[3] <= hi
+                    and -CORE_MIDDLE_ROW[1] * span <= off <= CORE_MIDDLE_ROW[0] * span):
+                return True
+        return False
+    return found(a, b, -1) and found(c, d, 1)
 
 
 def _pocket_table(frame: np.ndarray, hsv: np.ndarray, model: dict, felt_like: np.ndarray,
-                  limit: float) -> tuple[int, int, int, int] | None:
-    """The table from its corner pockets with pixels darker than ``limit``, or None."""
+                  limit: float, cored: bool = False) -> tuple[int, int, int, int] | None:
+    """The table from its corner pockets with pixels darker than ``limit``,
+    or None. ``cored``: from the small dark cores of ringed pockets, all six
+    of them (``CORE_SIZE``)."""
     dark = (hsv[:, :, 2] < limit).astype(np.uint8)
     # Cut thin dark lines (the neon table's rail bands, outlines) away from
     # the pockets, which they would otherwise join into long blobs. Pockets
@@ -2725,12 +2773,13 @@ def _pocket_table(frame: np.ndarray, hsv: np.ndarray, model: dict, felt_like: np
     holes = []
     for i in range(1, count):
         x, y, bw, bh, area = stats[i]
-        if area < 150 or area < .4 * bw * bh or not (.5 <= bw / max(1, bh) <= 2.5):
+        if area < (50 if cored else 150) or area < .4 * bw * bh or not (.5 <= bw / max(1, bh) <= 2.5):
             continue
         # A pocket opens onto the felt-coloured cushions. Requiring that keeps
         # dark wallpaper, letterbox bars and icons out of the candidates on a
-        # full multi-monitor desktop capture.
-        pad = int(bw * .6)
+        # full multi-monitor desktop capture. A ringed pocket's core lies
+        # ~3.5 of its own radii inside the pocket's rim: look past the ring.
+        pad = int(bw * (CORE_FELT_PAD if cored else .6))
         around = felt_like[max(0, y - pad):y + bh + pad, max(0, x - pad):x + bw + pad]
         if around.size == 0 or float(np.count_nonzero(around)) / around.size < .08:
             continue
@@ -2755,6 +2804,7 @@ def _pocket_table(frame: np.ndarray, hsv: np.ndarray, model: dict, felt_like: np
                 cx_, cy_ = kx, ky
         blobs.append((cx_, cy_, float(bw), float(area)))
     blobs = sorted(blobs, key=lambda b: -b[3])[:40]
+    size_range = CORE_SIZE if cored else (.035, .1)
     best = None
     for a in blobs:
         for b in blobs:
@@ -2762,7 +2812,7 @@ def _pocket_table(frame: np.ndarray, hsv: np.ndarray, model: dict, felt_like: np
             if dx < 200 or abs(b[1] - a[1]) > dx * .03:
                 continue
             size = (a[2] + b[2]) / 2
-            if not (.035 * dx <= size <= .1 * dx) or max(a[3], b[3]) > 2 * min(a[3], b[3]):
+            if not (size_range[0] * dx <= size <= size_range[1] * dx) or max(a[3], b[3]) > 2 * min(a[3], b[3]):
                 continue
             for c in blobs:
                 dy = c[1] - a[1]
@@ -2774,16 +2824,18 @@ def _pocket_table(frame: np.ndarray, hsv: np.ndarray, model: dict, felt_like: np
                     sizes = [p[3] for p in (a, b, c, d)]
                     if max(sizes) > 2 * min(sizes):
                         continue
+                    if cored and not _core_middles(blobs, a, b, c, d, dx):
+                        continue
                     error = (abs(b[1] - a[1]) + abs(d[1] - c[1]) + abs(c[0] - a[0]) + abs(d[0] - b[0])
                              + abs(dy / dx - .51) * dx * .2)
                     if best is None or error < best[0]:
                         best = (error, a, b, c, d)
-    if best is None:
+    if best is None and not cored:
         # A corner pocket can be hidden (the cue ball or the stick on it).
         # Three corners still fix the table when the long side's middle
         # pocket confirms the row that has both corners.
         best = _three_corner_fit(blobs, dark)
-    if best is None:
+    if best is None and not cored:
         best = _short_side_fit(blobs, sorted(holes, key=lambda b: -b[3])[:40])
     if best is None:
         return None
@@ -2928,9 +2980,16 @@ def refine_table_edges(frame: np.ndarray, table: tuple[int, int, int, int]) -> t
 
 def find_table_bounds(frame: np.ndarray) -> tuple[int, int, int, int] | None:
     """Playing area (cushion noses) as (x, y, width, height) in frame pixels."""
+    return find_table(frame)[0]
+
+
+def find_table(frame: np.ndarray) -> tuple[tuple[int, int, int, int] | None, str | None]:
+    """The playing area and how it was found: from the pockets ("pockets"),
+    from the cloth's colour ("cloth": less sure, it can take a 2:1 patch of
+    the cloth, such as the table's logo, for the table) or not (None, None)."""
     pocket_fit = table_from_pockets(frame)
     if pocket_fit is not None:
-        return refine_table_edges(frame, pocket_fit)
+        return refine_table_edges(frame, pocket_fit), "pockets"
     # Fallback when the pockets are cropped out (an overlay drawn tightly
     # around the felt): fit the felt colour instead.
     h, w = frame.shape[:2]
@@ -2976,7 +3035,7 @@ def find_table_bounds(frame: np.ndarray) -> tuple[int, int, int, int] | None:
             pad = max(1, int(min(tw, th) * .003))
             table = (max(0, x + pad), max(0, y + pad), min(w, tw - 2 * pad), min(h, th - 2 * pad))
             table = refine_table_edges(frame, table)
-    return table
+    return table, ("cloth" if table is not None else None)
 
 
 def felt_reference(roi_hsv: np.ndarray) -> tuple[float, float]:
@@ -5309,10 +5368,57 @@ def read_power_slider(frame: np.ndarray, slider: tuple[int, int, int, int] | Non
     return float(np.clip((shaft - SLIDER_REST) / (SLIDER_END - SLIDER_REST), 0.0, 1.0)) * 100
 
 
-def detect(frame: np.ndarray) -> Detection:
-    """Find the Miniclip felt, ball centers, and current game aim ray."""
+# The black 8: the median colour of its coloured part (white badge left out)
+# no lighter than EIGHT_MAX_L (OpenCV Lab, 0-255) and no more coloured than
+# EIGHT_MAX_CHROMA. Real 8s 1-19 and chroma 2 or less (own and public
+# screenshots), synthetic 24-27; the darkest other balls (maroon 7/15) 38-68
+# with chroma 21 or more.
+EIGHT_MAX_L = 45.0
+EIGHT_MAX_CHROMA = 12.0
+
+
+def find_eight(frame: np.ndarray, balls) -> tuple[int, int, int] | None:
+    """The 8 among ``balls`` (x, y, r, kind): the darkest colourless one."""
+    best = None
     h, w = frame.shape[:2]
-    table = find_table_bounds(frame)
+    for bx, by, br, kind in balls or []:
+        if kind == "cue":
+            continue
+        reach = int(np.ceil(br)) + 1
+        x0, x1 = max(0, int(bx) - reach), min(w, int(bx) + reach + 1)
+        y0, y1 = max(0, int(by) - reach), min(h, int(by) + reach + 1)
+        patch = frame[y0:y1, x0:x1]
+        if patch.size == 0:
+            continue
+        lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        inner = (np.hypot(xx - bx, yy - by) <= br * .9).reshape(-1)
+        chroma = np.hypot(lab[:, 1] - 128, lab[:, 2] - 128)
+        part = inner & ~((lab[:, 0] > 140) & (chroma < 25))
+        if part.sum() < 5:
+            continue
+        light, colour = float(np.median(lab[part, 0])), float(np.median(chroma[part]))
+        if light <= EIGHT_MAX_L and colour <= EIGHT_MAX_CHROMA and (best is None or light < best[0]):
+            best = (light, (int(bx), int(by), int(br)))
+    return best[1] if best else None
+
+
+def detect(frame: np.ndarray, table: tuple[int, int, int, int] | None = None) -> Detection:
+    """Find the Miniclip felt, ball centers, and current game aim ray.
+    ``table``: use this playing area instead of finding it (one held from an
+    earlier frame; ``Detection.table_source`` is then "held")."""
+    if table is None:
+        table, source = find_table(frame)
+    else:
+        table, source = tuple(int(v) for v in table), "held"
+    detection = _detect_on_table(frame, table)
+    if detection.table is not None:
+        detection.table_source = source
+    return detection
+
+
+def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None) -> Detection:
+    h, w = frame.shape[:2]
     if table is None:
         return Detection(note="Table not found — adjust the overlay to include the full felt.")
 
@@ -5724,7 +5830,10 @@ def detect(frame: np.ndarray) -> Detection:
                          pot=shot["pot"], pot_pocket=shot["pot_pocket"], stick_pull=shot["stick_pull"],
                          knock_paths=shot["knock"], deflect_paths=shot["deflect"],
                          chain_paths=shot["chain"],
+                         eight=find_eight(frame, balls), ball_looks=looks_of(frame, balls),
                          note=f"{shot['note']} · {len(balls)} ball candidates")
-    return Detection(table=table, balls=uniform_ball_size(balls), power_slider=slider,
+    balls = uniform_ball_size(balls)
+    return Detection(table=table, balls=balls, power_slider=slider, eight=find_eight(frame, balls),
+                     ball_looks=looks_of(frame, balls),
                      power_percent=read_power_slider(frame, slider),
                      note="Table found · cue ball not confidently identified")
