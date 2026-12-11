@@ -320,9 +320,48 @@ def practice_targets(balls, eight=None) -> list[int]:
     return rest if rest else list(range(len(balls)))
 
 
+def game_targets(balls, eight=None, hud=None) -> list[int] | None:
+    """Which balls may be recommended, from the game's top bar
+    (``hud_reader.Hud``); None: recommend nothing now.
+
+    Practice (or no bar read): every ball but the 8, the 8 once last. A
+    two-player game: nothing on the other player's turn or when the turn is
+    not read; on an open table every ball but the 8; with the group cleared
+    only the 8; with a group (solids or stripes) every ball but the 8 for
+    now: telling the balls on the table apart is the next step."""
+    if hud is None or hud.mode != "match":
+        return practice_targets(balls, eight)
+    if hud.turn != "me":
+        return None
+    group = hud.my_group
+    if group == "eight":
+        if eight is None:
+            return None
+        found = [i for i, b in enumerate(balls) if math.hypot(b[0] - eight[0], b[1] - eight[1]) <= b[2] * .5]
+        return found or None
+    if group in ("open", "solids", "stripes"):
+        # The 8 is never a target here, even when it is the only ball found.
+        rest = [i for i, b in enumerate(balls)
+                if eight is None or math.hypot(b[0] - eight[0], b[1] - eight[1]) > b[2] * .5]
+        return rest or None
+    return None
+
+
+def recommend_allowed(hud, practice: bool, game: bool) -> bool:
+    """Whether to recommend at all: in practice with its switch on, in a
+    two-player game only with the game switch on (the player turns it on for a
+    game against a friend or a bot; the screen cannot tell that from a ranked
+    game), and with the bar not read only with the game switch on."""
+    mode = hud.mode if hud is not None else None
+    if mode == "practice":
+        return practice
+    return game
+
+
 class ShotAdvisor:
-    """Recommendations for the overlay, worked out again only when the balls
-    or the cue ball moved (``MOVE_PX``); the lining up is checked every frame."""
+    """Recommendations for the overlay, worked out again only when the balls,
+    the cue ball (``MOVE_PX``) or the balls that may be potted changed; the
+    lining up is checked every frame."""
 
     MOVE_PX = 2.0
 
@@ -331,6 +370,7 @@ class ShotAdvisor:
 
     def reset(self):
         self._key = None
+        self._targets = None
         self._shots: list[Recommendation] = []
 
     def _same(self, key) -> bool:
@@ -339,16 +379,19 @@ class ShotAdvisor:
         return all(math.hypot(a[0] - b[0], a[1] - b[1]) <= self.MOVE_PX
                    for a, b in zip(key[1], self._key[1]))
 
-    def update(self, detection) -> list[Recommendation]:
-        """The shots to draw for this detection (empty without a cue ball)."""
+    def update(self, detection, hud=None) -> list[Recommendation]:
+        """The shots to draw for this detection (empty without a cue ball, or
+        when the top bar ``hud`` says it is not the player's shot)."""
         if detection.table is None or detection.cue is None or not detection.balls:
             return []
         cue = detection.cue
         balls = [b for b in detection.balls
                  if b[3] != "cue" and math.hypot(b[0] - cue[0], b[1] - cue[1]) > cue[2] * .5]
+        targets = game_targets(balls, getattr(detection, "eight", None), hud)
+        if targets is None:
+            return []
         key = (tuple(detection.table), [tuple(cue[:2])] + sorted((b[0], b[1]) for b in balls))
-        if not self._same(key):
-            self._key = key
-            eight = getattr(detection, "eight", None)
-            self._shots = find_shots(detection.table, cue, balls, practice_targets(balls, eight))
+        if not self._same(key) or targets != self._targets:
+            self._key, self._targets = key, targets
+            self._shots = find_shots(detection.table, cue, balls, targets)
         return lined_up(self._shots, cue, detection.ghost, detection.target)
