@@ -26,6 +26,7 @@ from detector import Detection, find_table_bounds
 import hud_reader
 from hud_reader import HudWatch, read_hud, strip_rect
 from shot_finder import ShotAdvisor, recommend_allowed
+import snapshot
 from tracking import ShotTracker, change_thumbnail, screen_changed  # noqa: F401 (re-exported)
 from window_capture import WindowCapture, find_mirror_window, window_picture, window_under
 from analysis_process import AnalysisProcess
@@ -528,6 +529,39 @@ class RefitTask(QRunnable):
         self.signals.done.emit(table)
 
 
+class SnapSignals(QObject):
+    done = Signal(str, object)   # folder (empty when it failed), files or the error
+
+
+class SnapTask(QRunnable):
+    """Save a snapshot (``snapshot``) away from the window thread: the mirror
+    window's own picture, the guide's area on screen with the guide drawn
+    (``area``, physical px) and ``info``."""
+    def __init__(self, hwnd: int | None, area: dict | None, info: dict):
+        super().__init__()
+        self.hwnd = hwnd
+        self.area = area
+        self.info = info
+        self.signals = SnapSignals()
+
+    def run(self):
+        try:
+            game = screen = None
+            if self.hwnd is not None:
+                got = window_picture(self.hwnd)
+                if got is not None:
+                    game = got[0]
+                    self.info["mirror_window"] = [got[1], got[2], game.shape[1], game.shape[0]]
+            if self.area is not None and self.area["width"] > 0 and self.area["height"] > 0:
+                shot = _capture_for_this_thread().grab(self.area)
+                screen = cv2.cvtColor(np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4),
+                                      cv2.COLOR_BGRA2BGR)
+            folder = snapshot.new_folder()
+            self.signals.done.emit(str(folder), snapshot.save(folder, {"game": game, "screen": screen}, self.info))
+        except Exception as error:
+            self.signals.done.emit("", str(error))
+
+
 class Overlay(QWidget):
     def __init__(self):
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
@@ -814,6 +848,15 @@ class Control(QMainWindow):
         self.hud_timer.setInterval(int(HudWatch.READ_SECONDS * 1000))
         self.hud_timer.timeout.connect(self._hud_tick)
         self.hud_timer.start()
+        # The snapshot key (F9) works anywhere in Windows, also with the
+        # mirror window in front: Windows sends WM_HOTKEY to this window.
+        self._snap_task = None
+        self._snap_note: tuple[str, float] | None = None
+        self._snap_key = snapshot.register_key(int(self.winId()))
+        self.snap_label = QLabel(
+            f"{snapshot.SNAP_KEY_NAME}: save a snapshot for a bug report (outputs\\snaps)" if self._snap_key
+            else f"{snapshot.SNAP_KEY_NAME} is taken by another program: no snapshot key")
+        self.snap_label.setStyleSheet("color:#667085")
         self.toggle.clicked.connect(self.toggle_guide)
         self.adjust.clicked.connect(self.toggle_adjust)
         self.fit.clicked.connect(self.fit_table)
@@ -826,6 +869,7 @@ class Control(QMainWindow):
         tools = QHBoxLayout(); tools.addWidget(self.redetect); tools.addWidget(self.style_button)
         layout.addLayout(tools); layout.addWidget(self.recommend); layout.addWidget(self.recommend_game)
         layout.addWidget(self.label)
+        layout.addWidget(self.snap_label)
         note = QLabel("Visual estimates only. No gameplay inputs are sent.")
         note.setStyleSheet("color:#667085")
         layout.addWidget(note)
@@ -1269,7 +1313,58 @@ class Control(QMainWindow):
         if self._status is None:
             return
         bar = f" · {hud_reader.describe(self.hud_watch.current(now))}" if self._recommending() else ""
+        if self._snap_note is not None and now < self._snap_note[1]:
+            bar += f"\n{self._snap_note[0]}"
         self.label.setText(self._status + bar)
+
+    # How long the status line says where a snapshot went.
+    SNAP_NOTE_SECONDS = 6.0
+
+    def nativeEvent(self, event_type, message):
+        if snapshot.is_snap_message(message):
+            self.save_snapshot()
+            return True, 0
+        return super().nativeEvent(event_type, message)
+
+    def save_snapshot(self):
+        """Save what the app sees and draws now (``snapshot``), off the window thread."""
+        if self._snap_task is not None:
+            return
+        now = time.monotonic()
+        area = self.overlay.capture_rect() if self.overlay.isVisible() else None
+        hwnd = self._mirror_window(area) if area is not None else None
+        if hwnd is None:
+            try:
+                hwnd = find_mirror_window(os.getpid())
+            except Exception:
+                hwnd = None
+        detection = self.overlay.detection if self.overlay.active else None
+        info = snapshot.describe(
+            detection, self.hud_watch.current(now) if self._recommending() else None,
+            guide_on=self.overlay.active, guide_area=area, status=self.label.text(),
+            recommend_practice=self.recommend.isChecked(), recommend_game=self.recommend_game.isChecked())
+        task = SnapTask(hwnd, area, info)
+        task.signals.done.connect(self._snap_done)
+        self._snap_task = task
+        self._set_snap_note("Saving a snapshot…")
+        self.thread_pool.start(task)
+
+    def _snap_done(self, folder: str, result):
+        self._snap_task = None
+        if folder:
+            shown = os.path.relpath(folder, snapshot.ROOT) if folder.startswith(str(snapshot.ROOT)) else folder
+            self._set_snap_note(f"Snapshot saved: {shown} ({', '.join(result)})")
+        else:
+            self._set_snap_note(f"Snapshot failed: {result}")
+
+    def _set_snap_note(self, text: str):
+        now = time.monotonic()
+        self._snap_note = (text, now + self.SNAP_NOTE_SECONDS)
+        self.last_snapshot = text
+        if self._status is not None:
+            self._show_status(now)
+        else:
+            self.label.setText(text)
 
     def _refresh_recommendations(self):
         """Work the recommendations out again for the guide on screen: the
@@ -1340,6 +1435,9 @@ class Control(QMainWindow):
     def closeEvent(self, e):
         self.timer.stop()
         self.hud_timer.stop()
+        if self._snap_key:
+            snapshot.unregister_key(int(self.winId()))
+            self._snap_key = False
         self.overlay.close()
         if self.synthetic_window is not None:
             self.synthetic_window.close()
