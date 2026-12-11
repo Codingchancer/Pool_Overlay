@@ -151,8 +151,8 @@ def paint_guide(p: QPainter, d: Detection, width: int, height: int, adjusting: b
     for bx, by, br in d.blockers or []:
         p.setPen(pen(QColor(255, 140, 40, a), 2, Qt.PenStyle.DotLine))
         p.drawEllipse(QPointF(bx, by), br + 5, br + 5)
-    # One level through a ball in the way: where that ball goes (orange, like
-    # its dotted ring) and where the moving ball deflects to (dash-dot in the
+    # The first ball in the way: where that ball goes (orange, like its
+    # dotted ring) and where the moving ball deflects to (dash-dot in the
     # colour of the path it was on). Entry 0 follows the object path, entry 1
     # the cue path.
     limit = None if style.show_bounce else 1
@@ -168,6 +168,13 @@ def paint_guide(p: QPainter, d: Detection, width: int, height: int, adjusting: b
         colour = style.colour("object" if index == 0 else "cue", knock_alpha)
         for start, end in (segments or [])[:limit]:
             p.setPen(pen(colour, 2 * thick, Qt.PenStyle.DashDotLine))
+            p.drawLine(QPoint(*start), QPoint(*end))
+    # The next ball along (a knock or deflect path runs into it, maybe after
+    # a cushion): where it goes, dotted and fainter still, as it is the
+    # least sure. No cushion outlines for these, to keep the table readable.
+    for segments in getattr(d, "chain_paths", None) or []:
+        for start, end in (segments or [])[:limit]:
+            p.setPen(pen(QColor(255, 140, 40, round(a * .4)), 2.5 * thick, Qt.PenStyle.DotLine))
             p.drawLine(QPoint(*start), QPoint(*end))
     # Where a path meets a cushion, a thin ball outline: the path follows the
     # ball's centre, which turns one radius before the cushion, while the
