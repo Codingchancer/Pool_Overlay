@@ -1234,8 +1234,7 @@ class Control(QMainWindow):
         if recommendations is not None:
             detection.recommendations = recommendations
         before = self.stabilizer.shown
-        if GuideStabilizer.has_shot(detection) and before is not None \
-                and bool(getattr(before, "recommendations", None)) != bool(detection.recommendations):
+        if before is not None and bool(getattr(before, "recommendations", None)) != bool(detection.recommendations):
             # Recommendations came or went (the turn passed, the bar was read):
             # draw this frame even if the shot itself is unchanged.
             self.stabilizer.reset()
@@ -1256,14 +1255,15 @@ class Control(QMainWindow):
 
     def _recommendations_for(self, detection: Detection, now: float):
         """The shots to draw with ``detection``, or None (switched off, not
-        allowed here, not the player's shot, or no aim line: the balls are
-        still and it is a turn only while the game draws it)."""
-        if not self._recommending() or not GuideStabilizer.has_shot(detection):
+        allowed here, no cue ball, or not the player's shot). Also with no
+        aim line, as while the game asks for the pocket to be called first:
+        the advisor then waits for the balls to stand still."""
+        if not self._recommending() or detection is None or detection.cue is None:
             return None
         hud = self.hud_watch.current(now)
         if not recommend_allowed(hud, self.recommend.isChecked(), self.recommend_game.isChecked()):
             return None
-        return self.advisor.update(detection, hud)
+        return self.advisor.update(detection, hud, now)
 
     def _show_status(self, now: float):
         if self._status is None:
@@ -1291,6 +1291,10 @@ class Control(QMainWindow):
         shown = self.overlay.detection
         if self.overlay.active and self._recommending() and shown is not None and shown.table is not None:
             self._read_hud(shown, time.monotonic())
+            # The table area may not change while the game waits for the
+            # pocket to be called: no new frame comes, so the balls standing
+            # still long enough is noticed here.
+            self._refresh_recommendations()
 
     def _read_hud(self, detection: Detection, now: float):
         """Start reading the top bar above the table when it is due."""

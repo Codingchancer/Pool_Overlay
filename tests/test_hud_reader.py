@@ -14,6 +14,7 @@ import fake_game
 import hud_reader
 from fake_game import HudLook, draw_hud
 from hud_reader import Hud, HudWatch, Row, describe, read_hud, strip_rect
+from ball_identity import COLOURS
 from shot_finder import ShotAdvisor, game_targets, recommend_allowed
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -216,9 +217,23 @@ class GameTargetsTest(unittest.TestCase):
         self.assertEqual(game_targets(self.BALLS, self.EIGHT, None), [0, 2])
 
     def test_only_on_my_turn(self):
-        self.assertIsNone(game_targets(self.BALLS, self.EIGHT, self._hud("them", [1])))
-        self.assertIsNone(game_targets(self.BALLS, self.EIGHT, self._hud(None, [1])))
-        self.assertEqual(game_targets(self.BALLS, self.EIGHT, self._hud("me", [1])), [0, 2])
+        self.assertIsNone(game_targets(self.BALLS, self.EIGHT, self._hud("them", [], [])))
+        self.assertIsNone(game_targets(self.BALLS, self.EIGHT, self._hud(None, [], [])))
+        self.assertEqual(game_targets(self.BALLS, self.EIGHT, self._hud("me", [], [])), [0, 2])
+
+    def test_with_a_group_only_my_balls(self):
+        """A red solid at 300, the 8 at 500, a red stripe at 700."""
+        def look(x, y, lab, white):
+            return {"x": x, "y": y, "lab": list(lab), "white": white}
+        looks = [look(300.0, 300.0, COLOURS[3], .05), look(500.0, 300.0, (2, 128, 128), .05),
+                 look(700.0, 400.0, COLOURS[3], .5)]
+        self.assertEqual(game_targets(self.BALLS, self.EIGHT, self._hud("me", [3], [11]), looks), [0])
+        self.assertEqual(game_targets(self.BALLS, self.EIGHT, self._hud("me", [11], [3]), looks), [2])
+        self.assertIsNone(game_targets(self.BALLS, self.EIGHT, self._hud("them", [3], [11]), looks))
+        # Balls not told apart: nothing rather than the other player's balls.
+        self.assertIsNone(game_targets(self.BALLS, self.EIGHT, self._hud("me", [3], [11])))
+        unsure = [dict(f, white=.2) for f in looks]
+        self.assertIsNone(game_targets(self.BALLS, self.EIGHT, self._hud("me", [3], [11]), unsure))
 
     def test_open_table_and_the_eight(self):
         self.assertEqual(game_targets(self.BALLS, self.EIGHT, self._hud("me", [], [])), [0, 2])
@@ -235,18 +250,41 @@ class GameTargetsTest(unittest.TestCase):
         self.assertFalse(recommend_allowed(None, True, False))
         self.assertTrue(recommend_allowed(None, True, True))
 
-    def test_advisor_shows_nothing_on_their_turn(self):
+    @staticmethod
+    def _detection(aim=True, moved=0.0):
         scene = fake_game.random_scene(5)
         frame, truth = fake_game.render(scene)
         r = truth.radius
         cue = (*truth.cue, r)
         balls = [(x, y, r, "ball") for x, y in truth.balls.values() if (x, y) != tuple(truth.cue)]
-        detection = SimpleNamespace(table=truth.table, cue=cue, balls=[(*cue, "cue")] + balls,
-                                    ghost=None, target=None, eight=None)
+        balls[0] = (balls[0][0] + moved, *balls[0][1:])
+        return SimpleNamespace(table=truth.table, cue=cue, balls=[(*cue, "cue")] + balls,
+                               aim_segments=[((0, 0), (1, 1))] if aim else None,
+                               ghost=None, target=None, eight=None)
+
+    def test_advisor_shows_nothing_on_their_turn(self):
+        detection = self._detection()
         advisor = ShotAdvisor()
-        self.assertTrue(advisor.update(detection, Hud("practice", "me")))
-        self.assertEqual(advisor.update(detection, self._hud("them", [1])), [])
-        self.assertTrue(advisor.update(detection, self._hud("me", [1])))
+        self.assertTrue(advisor.update(detection, Hud("practice", "me"), now=0.0))
+        self.assertEqual(advisor.update(detection, self._hud("them", [], []), now=.1), [])
+        self.assertTrue(advisor.update(detection, self._hud("me", [], []), now=.2))
+
+    def test_without_an_aim_line_once_the_balls_stand_still(self):
+        """Games where the pocket is called first show no aim line until it
+        is: the shots show once the balls have stood still a moment (the
+        bar's turn lags them stopping)."""
+        still = self._detection(aim=False)
+        advisor = ShotAdvisor()
+        wait = ShotAdvisor.STILL_SECONDS
+        self.assertEqual(advisor.update(still, None, now=10.0), [])
+        self.assertEqual(advisor.update(still, None, now=10.0 + wait - .1), [])
+        self.assertTrue(advisor.update(still, None, now=10.0 + wait))
+        # A ball moved: the wait starts again.
+        moved = self._detection(aim=False, moved=6.0)
+        self.assertEqual(advisor.update(moved, None, now=12.0), [])
+        self.assertTrue(advisor.update(moved, None, now=12.0 + wait))
+        # With the aim line the balls are still: at once.
+        self.assertTrue(ShotAdvisor().update(self._detection(aim=True), None, now=0.0))
 
 
 @unittest.skipUnless(LABELS.exists(), "no labels")

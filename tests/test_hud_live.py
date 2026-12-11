@@ -5,8 +5,9 @@ The guide's area is the table plus 6%; the bar lies above it, so the app
 grabs that strip on its own (``overlay.HudTask``) from the mirror window's
 picture. Here a window titled like the test tables shows a synthetic table
 with a bar drawn by ``fake_game.draw_hud``; the picture is swapped to play
-through a practice bar, the other player's turn, the player's own turn and a
-new game.
+through a practice bar, the other player's turn, the player's own turn (only
+the player's solids recommended), the game asking for the pocket to be
+called (no aim line) and a new game.
 """
 import ctypes
 import os
@@ -22,11 +23,14 @@ os.environ.setdefault("POOL_OVERLAY_NO_PROCESS", "1")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from dataclasses import replace
+
 import cv2
+import numpy as np
 
 import fake_game
 from fake_game import HudLook, draw_hud
-from shot_finder import find_shots, practice_targets
+from shot_finder import find_shots
 
 WINDOWS = sys.platform == "win32"
 TITLE = "Synthetic top bar test table"
@@ -79,17 +83,23 @@ def _find_window(title, timeout=20.0):
 
 def _scene_with_shots():
     """A live-window scene (room above the table for the bar) with at least
-    one straight pot for the recommender."""
-    for seed in range(40):
+    one straight pot on a solid. Returns the frame, the same frame without
+    the game's aim line, the table, the solids and stripes on it and the
+    solids' centres."""
+    for seed in range(60):
         scene = fake_game.live_scene(seed, 1100)
         frame, truth = fake_game.render(scene)
         if truth.ghost is None:
             continue
         r = truth.radius
-        balls = [(x, y, r, "ball") for x, y in truth.balls.values() if (x, y) != tuple(truth.cue)]
-        if find_shots(truth.table, (*truth.cue, r), balls, practice_targets(balls), radius=r):
-            return frame, scene.table
-    raise unittest.SkipTest("no scene with a straight pot")
+        numbers = sorted(truth.balls)
+        balls = [(*truth.balls[n], r, "ball") for n in numbers]
+        solids = [i for i, n in enumerate(numbers) if n < 8]
+        if find_shots(truth.table, (*truth.cue, r), balls, solids, radius=r):
+            no_aim, _ = fake_game.render(replace(scene, show_guide=False))
+            return (frame, no_aim, scene.table, tuple(n for n in numbers if n < 8),
+                    tuple(n for n in numbers if n > 8), [truth.balls[n] for n in numbers if n < 8])
+    raise unittest.SkipTest("no scene with a straight pot on a solid")
 
 
 @unittest.skipUnless(WINDOWS, "window capture is Windows only")
@@ -99,7 +109,7 @@ class LiveTopBarTests(unittest.TestCase):
     def setUpClass(cls):
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
-        cls.frame, cls.table = _scene_with_shots()
+        cls.frame, cls.no_aim, cls.table, cls.solids, cls.stripes, cls.solid_spots = _scene_with_shots()
         cls.folder = tempfile.mkdtemp()
         cls.path = os.path.join(cls.folder, "table.png")
         cls.show(HudLook("practice", "me"))
@@ -119,9 +129,9 @@ class LiveTopBarTests(unittest.TestCase):
         cls.helper.wait(5)
 
     @classmethod
-    def show(cls, look):
+    def show(cls, look, aim=True):
         temporary = cls.path + ".tmp.png"
-        cv2.imwrite(temporary, draw_hud(cls.frame, cls.table, look))
+        cv2.imwrite(temporary, draw_hud(cls.frame if aim else cls.no_aim, cls.table, look))
         os.replace(temporary, cls.path)
 
     def setUp(self):
@@ -172,7 +182,7 @@ class LiveTopBarTests(unittest.TestCase):
             self.assertIn("practice", control.label.text())
 
             # A two-player game: nothing without the game switch.
-            self.show(HudLook("match", "them", (1, 2, 3), (9, 10)))
+            self.show(HudLook("match", "them", self.solids, self.stripes))
             self.assertTrue(self.pump(lambda: hud() is not None and hud().mode == "match"
                                       and hud().turn == "them"), f"bar read as {hud()}")
             self.assertTrue(self.pump(lambda: not shown()))
@@ -182,11 +192,23 @@ class LiveTopBarTests(unittest.TestCase):
             self.assertEqual(shown(), [])
             self.assertIn("their turn", control.label.text())
 
-            # My turn: recommendations come back.
-            self.show(HudLook("match", "me", (1, 2, 3), (9, 10)))
+            # My turn: recommendations come back, on my solids only.
+            self.show(HudLook("match", "me", self.solids, self.stripes))
             self.assertTrue(self.pump(lambda: hud().turn == "me" and bool(shown())),
                             f"bar read as {hud()}, {len(shown())} shown")
-            self.assertIn("solids 1 2 3", control.label.text())
+            self.assertIn("solids " + " ".join(map(str, self.solids)), control.label.text())
+            area = control.overlay.capture_rect()
+            for shot in shown():
+                spot = (shot.ball[0] + area["left"] - X, shot.ball[1] + area["top"] - Y)
+                self.assertLess(min(np.hypot(spot[0] - sx, spot[1] - sy) for sx, sy in self.solid_spots), 4,
+                                f"{shot.ball} is no solid")
+
+            # The game asks for the pocket to be called: no aim line, the
+            # recommendations stay.
+            self.show(HudLook("match", "me", self.solids, self.stripes), aim=False)
+            self.assertTrue(self.pump(lambda: not control.overlay.detection.aim_segments and bool(shown()),
+                                      timeout=15.0),
+                            f"aim line {bool(control.overlay.detection.aim_segments)}, {len(shown())} shown")
 
             # A new game (both rows empty again): the game switch turns itself off.
             self.show(HudLook("match", "me", (), ()))

@@ -29,6 +29,10 @@ REAL_LIT = ROOT / "outputs/bad/lit-pockets/frame.png"
 # the same table with gold rails.
 REAL_BLUE_AREA = ROOT / "outputs/bad/blue-live/cleaned.png"
 REAL_GOLD = ROOT / "outputs/bad/gold-rails/screen_2560.png"
+# The guide's area on the real gold table with every pocket ringed red by
+# the game (only a small black core dark): the cloth-colour fallback took
+# the table's logo for the table there.
+REAL_RINGED = ROOT / "outputs/bad/ringed-pockets/area.png"
 # The guide's table border as capture.py draws it: QColor(60, 255, 180, 110), 2 px.
 BORDER_BGR = np.array([180, 255, 60], np.float32)
 BORDER_ALPHA = 110 / 255
@@ -40,6 +44,15 @@ def light_pocket(frame, px, py, hole):
     """A pocket lit as the game does it: a bright red ring round a small dark core."""
     cv2.circle(frame, (int(round(px)), int(round(py))), int(round(hole * 1.2)), (40, 30, 225), -1, cv2.LINE_AA)
     cv2.circle(frame, (int(round(px)), int(round(py))), int(round(hole * .5)), (8, 6, 20), -1, cv2.LINE_AA)
+
+
+def ring_pocket(frame, px, py, hole):
+    """A pocket ringed as on the real gold table (measured from its centre
+    out, in shares of the pocket's radius): a black core to .28, a bright red
+    ring from .33 to .6, dark red (brightness ~45) to the rim."""
+    centre = (int(round(px)), int(round(py)))
+    for share, colour in ((1.0, (2, 2, 46)), (.6, (3, 2, 166)), (.33, (1, 0, 60)), (.28, (0, 0, 3))):
+        cv2.circle(frame, centre, int(round(hole * share)), colour, -1, cv2.LINE_AA)
 
 
 def draw_border(frame, table):
@@ -119,6 +132,77 @@ class LitPocketTests(unittest.TestCase):
                                          f"{cloth} seed {seed} {side}: {found} vs {truth.table}")
 
 
+    def test_every_pocket_ringed(self):
+        """The game rings all six pockets (only their small cores dark): the
+        table comes from those cores, not the cloth's colour."""
+        for draw in (light_pocket, ring_pocket):
+            for cloth in CLOTHS:
+                for seed in SEEDS[:3]:
+                    frame, truth = fg.render(fg.random_scene(seed, "scatter", cloth))
+                    for hole in fg.pocket_holes(truth.table):
+                        draw(frame, *hole)
+                    with self.subTest(draw=draw.__name__, cloth=cloth, seed=seed):
+                        found, source = detector.find_table(frame)
+                        # light_pocket's core (brightness 20) is no pocket on
+                        # the near-black cloth (limit 8; real cores 0-12):
+                        # there the cloth's colour gives the table.
+                        if not (draw is light_pocket and cloth == "black"):
+                            self.assertEqual(source, "pockets", found)
+                        self.assertLessEqual(error(found, truth.table), 2.0, f"{found} vs {truth.table}")
+
+    def test_ringed_cores_count_only_all_six(self):
+        """Four ringed corners without both middle pockets' cores are no table."""
+        for cloth in CLOTHS:
+            frame, truth = fg.render(fg.random_scene(SEEDS[0], "scatter", cloth))
+            holes = fg.pocket_holes(truth.table)
+            for hole in holes:
+                ring_pocket(frame, *hole)
+            px, py, hole = holes[4]
+            cv2.circle(frame, (int(round(px)), int(round(py))), int(round(hole * .4)), (3, 2, 166), -1)
+            with self.subTest(cloth=cloth):
+                self.assertIsNone(detector.table_from_pockets(frame))
+
+
+class TableHoldTests(unittest.TestCase):
+    """``ShotTracker`` keeps the table last found from its pockets when a
+    later full detection finds one only by the cloth's colour, lying inside
+    it (the guide jumped onto the gold table's logo for a moment)."""
+    POCKETS = (100, 80, 800, 400)
+    LOGO = (400, 230, 200, 100)
+
+    def run_tracker(self, second, later=1.0, second_shape=(600, 1000, 3)):
+        from tracking import ShotTracker
+        calls = []
+
+        def full(frame, table=None):
+            calls.append(table)
+            if table is not None:
+                return detector.Detection(table=tuple(table), table_source="held")
+            if len(calls) == 1:
+                return detector.Detection(table=self.POCKETS, table_source="pockets")
+            return detector.Detection(table=second, table_source="cloth")
+        tracker = ShotTracker(full_detect=full)
+        tracker.detect(np.zeros((600, 1000, 3), np.uint8), now=0.0)
+        return tracker.detect(np.zeros(second_shape, np.uint8), now=later), calls
+
+    def test_a_cloth_fit_inside_is_not_taken(self):
+        found, calls = self.run_tracker(self.LOGO)
+        self.assertEqual(found.table, self.POCKETS)
+        self.assertEqual(found.table_source, "held")
+        self.assertEqual(calls[-1], self.POCKETS)
+
+    def test_other_cloth_fits_are_taken(self):
+        for second, kwargs in (((50, 40, 900, 450), {}),            # larger: the table moved
+                               ((110, 85, 780, 390), {}),            # nearly the same table
+                               ((700, 300, 250, 125), {}),           # sticking out
+                               (self.LOGO, {"later": 31.0}),         # held too long
+                               (self.LOGO, {"second_shape": (700, 1000, 3)})):  # another area
+            with self.subTest(second=second, **kwargs):
+                found, _ = self.run_tracker(second, **kwargs)
+                self.assertEqual(found.table, second)
+                self.assertEqual(found.table_source, "cloth")
+
+
 class GuideBorderTests(unittest.TestCase):
     def test_border_inside_the_cushion_is_not_the_edge(self):
         """The border drawn ~2% of the table inside a cushion (a table fitted
@@ -191,6 +275,16 @@ class RealGuideAreaTests(unittest.TestCase):
         screen = cv2.imread(str(REAL_GOLD))
         frame = np.ascontiguousarray(screen[289:1231, 431:2129])
         check_corners(self, detector.find_table_bounds(frame), (91, 91, 1607, 851))
+
+
+@unittest.skipUnless(REAL_RINGED.exists(), "real screenshot not present")
+class RealRingedPocketTests(unittest.TestCase):
+    def test_gold_table_with_every_pocket_ringed(self):
+        """Fitted from the pockets' cores, edges on the cushions' drops
+        (measured: left 75, top 70, right 1257, bottom 664), not the logo."""
+        found, source = detector.find_table(cv2.imread(str(REAL_RINGED)))
+        self.assertEqual(source, "pockets")
+        check_corners(self, found, (75, 70, 1257, 664), px=2)
 
 
 @unittest.skipUnless(REAL_LIT.exists(), "real screenshot not present")
