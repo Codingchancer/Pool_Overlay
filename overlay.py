@@ -23,7 +23,9 @@ from capture import (GUIDE_COLOURS, GUIDE_THICKNESS, PAINT_SETTLE, DEFAULT_STYLE
                      load_guide_style, logical_to_physical, paint_guide, physical_to_logical, remove_overlay,
                      render_guide_layer, save_guide_style, shown_layer)
 from detector import Detection, find_table_bounds
-from shot_finder import ShotAdvisor
+import hud_reader
+from hud_reader import HudWatch, read_hud, strip_rect
+from shot_finder import ShotAdvisor, recommend_allowed
 from tracking import ShotTracker, change_thumbnail, screen_changed  # noqa: F401 (re-exported)
 from window_capture import WindowCapture, find_mirror_window, window_picture, window_under
 from analysis_process import AnalysisProcess
@@ -453,6 +455,45 @@ def table_in_window(hwnd: int | None) -> tuple[int, int, int, int] | None:
     return left + x, top + y, width, height
 
 
+class HudSignals(QObject):
+    done = Signal(object, float)
+
+
+class HudTask(QRunnable):
+    """Read the game's top bar (``hud_reader``) away from the window thread.
+
+    The bar lies above the guide's area, so it is a grab of its own: the
+    strip above the table from the mirror window's own picture (else the
+    screen; the guide is not drawn there), ~10 ms every half second.
+    ``table`` is the table in physical screen px.
+    """
+    def __init__(self, hwnd: int | None, table: tuple, asked_at: float):
+        super().__init__()
+        self.hwnd = hwnd
+        self.table = table
+        self.asked_at = asked_at
+        self.signals = HudSignals()
+
+    def run(self):
+        hud = hud_reader.Hud()
+        try:
+            x, y, w, h = strip_rect(self.table)
+            if w > 0 and h > 0:
+                region = {"left": x, "top": y, "width": w, "height": h}
+                strip = None
+                if self.hwnd is not None:
+                    strip = _window_capture_for_this_thread(self.hwnd).grab(region)
+                if strip is None:
+                    shot = _capture_for_this_thread().grab(region)
+                    strip = cv2.cvtColor(np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4),
+                                         cv2.COLOR_BGRA2BGR)
+                tx, ty, tw, th = self.table
+                hud = read_hud(strip, (tx - x, ty - y, tw, th))
+        except Exception:
+            hud = hud_reader.Hud()
+        self.signals.done.emit(hud, self.asked_at)
+
+
 class RefitSignals(QObject):
     done = Signal(object)
 
@@ -746,14 +787,33 @@ class Control(QMainWindow):
         self.style_button.setToolTip("Line colours, thickness and length. Saved for the next start.")
         self.style_button.clicked.connect(self.open_guide_settings)
         self.style_window = None
-        # Shot recommendations: off at every start, switched on by the player.
-        # Step 1 knows no groups yet (every ball but the 8 counts), so it is
-        # meant for practice; two-player games need the HUD reader first.
-        self.recommend = QCheckBox("Recommend shots (practice)")
-        self.recommend.setToolTip("Draws the best straight pots, numbered, with the chance they go in. Every ball "
-                                  "but the 8 counts (practice). Line the game's aim up on one: it turns green.")
+        # Shot recommendations. The game's top bar (read twice a second,
+        # ``hud_reader``) tells practice from a two-player game, whose turn it
+        # is and which balls the player has left. In practice they show while
+        # this switch is on (on at start); in a two-player game only with the
+        # second switch, turned on for a game against a friend or a bot, never
+        # a ranked online game (the screen cannot tell them apart); it turns
+        # itself off when a new game starts.
+        self.recommend = QCheckBox("Recommend shots in practice")
+        self.recommend.setChecked(True)
+        self.recommend.setToolTip("Draws the best straight pots, numbered, with the chance they go in. Line the "
+                                  "game's aim up on one: it turns green.")
         self.recommend.toggled.connect(self._recommend_toggled)
+        self.recommend_game = QCheckBox("… and in this game (a friend or a bot, never ranked)")
+        self.recommend_game.setToolTip("Only on your turn, read from the game's top bar. Open table: every ball but "
+                                       "the 8; on the 8: only the 8. Turns itself off when a new game starts.")
+        self.recommend_game.toggled.connect(self._recommend_toggled)
         self.advisor = ShotAdvisor()
+        self.hud_watch = HudWatch()
+        self._hud_pending = False
+        self._hud_task = None
+        self._status = None     # the status line's analysis part (the bar's reading follows it)
+        # The bar is read on its own timer: the analysis skips frames whose
+        # table area did not change, but the bar changes without it.
+        self.hud_timer = QTimer(self)
+        self.hud_timer.setInterval(int(HudWatch.READ_SECONDS * 1000))
+        self.hud_timer.timeout.connect(self._hud_tick)
+        self.hud_timer.start()
         self.toggle.clicked.connect(self.toggle_guide)
         self.adjust.clicked.connect(self.toggle_adjust)
         self.fit.clicked.connect(self.fit_table)
@@ -764,7 +824,8 @@ class Control(QMainWindow):
         layout.addWidget(self.screenshot_test)
         layout.addWidget(self.synthetic)
         tools = QHBoxLayout(); tools.addWidget(self.redetect); tools.addWidget(self.style_button)
-        layout.addLayout(tools); layout.addWidget(self.recommend); layout.addWidget(self.label)
+        layout.addLayout(tools); layout.addWidget(self.recommend); layout.addWidget(self.recommend_game)
+        layout.addWidget(self.label)
         note = QLabel("Visual estimates only. No gameplay inputs are sent.")
         note.setStyleSheet("color:#667085")
         layout.addWidget(note)
@@ -1166,15 +1227,22 @@ class Control(QMainWindow):
             if self._stabilized_rect is not None:
                 self.tracker = ShotTracker()
             self._stabilized_rect = geometry.getRect()
-        if self.recommend.isChecked() and GuideStabilizer.has_shot(detection):
-            # Only while the aim line shows: the balls are still and it is a
-            # turn (worked out again only when the balls moved).
-            detection.recommendations = self.advisor.update(detection)
+        now = time.monotonic()
+        if self._recommending():
+            self._read_hud(detection, now)
+        recommendations = self._recommendations_for(detection, now)
+        if recommendations is not None:
+            detection.recommendations = recommendations
+        before = self.stabilizer.shown
+        if before is not None and bool(getattr(before, "recommendations", None)) != bool(detection.recommendations):
+            # Recommendations came or went (the turn passed, the bar was read):
+            # draw this frame even if the shot itself is unchanged.
+            self.stabilizer.reset()
         shown = self.stabilizer.update(detection)
         # Analysed frames in the last second, shown so the speed is visible.
-        now = time.monotonic()
         self._analysed_at = [t for t in self._analysed_at if now - t < 1.0] + [now]
-        self.label.setText(f"{shown.note} · {len(self._analysed_at)} updates/s · {source}")
+        self._status = f"{shown.note} · {len(self._analysed_at)} updates/s · {source}"
+        self._show_status(now)
         # Same shot as on screen: no repaint, so the guide stays perfectly still.
         if shown is not self.overlay.detection:
             self.overlay.detection = shown
@@ -1182,13 +1250,85 @@ class Control(QMainWindow):
             # knows this drawing (the screen may show it by then).
             self.overlay.repaint()
 
+    def _recommending(self) -> bool:
+        return self.recommend.isChecked() or self.recommend_game.isChecked()
+
+    def _recommendations_for(self, detection: Detection, now: float):
+        """The shots to draw with ``detection``, or None (switched off, not
+        allowed here, no cue ball, or not the player's shot). Also with no
+        aim line, as while the game asks for the pocket to be called first:
+        the advisor then waits for the balls to stand still."""
+        if not self._recommending() or detection is None or detection.cue is None:
+            return None
+        hud = self.hud_watch.current(now)
+        if not recommend_allowed(hud, self.recommend.isChecked(), self.recommend_game.isChecked()):
+            return None
+        return self.advisor.update(detection, hud, now)
+
+    def _show_status(self, now: float):
+        if self._status is None:
+            return
+        bar = f" · {hud_reader.describe(self.hud_watch.current(now))}" if self._recommending() else ""
+        self.label.setText(self._status + bar)
+
+    def _refresh_recommendations(self):
+        """Work the recommendations out again for the guide on screen: the
+        bar's reading or a switch changed while the table stayed still, and
+        no new frame would come to show it."""
+        shown = self.overlay.detection
+        if shown is None:
+            return
+        recommendations = self._recommendations_for(shown, time.monotonic()) if self.overlay.active else None
+        if (recommendations or None) == (shown.recommendations or None):
+            return
+        new = dataclasses.replace(shown, recommendations=recommendations or None)
+        if self.stabilizer.shown is shown:
+            self.stabilizer.shown = new
+        self.overlay.detection = new
+        self.overlay.repaint()
+
+    def _hud_tick(self):
+        shown = self.overlay.detection
+        if self.overlay.active and self._recommending() and shown is not None and shown.table is not None:
+            self._read_hud(shown, time.monotonic())
+            # The table area may not change while the game waits for the
+            # pocket to be called: no new frame comes, so the balls standing
+            # still long enough is noticed here.
+            self._refresh_recommendations()
+
+    def _read_hud(self, detection: Detection, now: float):
+        """Start reading the top bar above the table when it is due."""
+        if self._hud_pending or detection.table is None or not self.hud_watch.due(now):
+            return
+        area = self.overlay.capture_rect()
+        x, y, w, h = detection.table
+        task = HudTask(self._mirror_window(area), (area["left"] + x, area["top"] + y, w, h), now)
+        task.signals.done.connect(self._hud_done)
+        self.hud_watch.asked(now)
+        self._hud_pending = True
+        self._hud_task = task  # keep its signals alive until it reports
+        self.thread_pool.start(task)
+
+    def _hud_done(self, hud, asked_at: float):
+        self._hud_pending = False
+        self._hud_task = None
+        now = time.monotonic()
+        before = self.hud_watch.current(now)
+        if self.hud_watch.update(hud, asked_at) and self.recommend_game.isChecked():
+            # A new game: the friend-game switch was for the last one.
+            self.recommend_game.setChecked(False)
+        if self.hud_watch.current(now) != before:
+            self._refresh_recommendations()
+            if self.overlay.active:
+                self._show_status(now)
+
     def _recommend_toggled(self, on: bool):
-        """Show or hide the recommendations from the next frame on."""
+        """Show or hide the recommendations at once."""
+        # (The bar's reading is kept: while both switches were off it was not
+        # read, and a reading older than HudWatch.HOLD_SECONDS starts afresh.)
         self.advisor.reset()
         self.stabilizer.reset()
-        if not on and getattr(self.overlay.detection, "recommendations", None):
-            self.overlay.detection = dataclasses.replace(self.overlay.detection, recommendations=None)
-            self.overlay.repaint()
+        self._refresh_recommendations()
 
     def _analysis_failed(self, message: str):
         self.analysis_pending = False
@@ -1199,6 +1339,7 @@ class Control(QMainWindow):
 
     def closeEvent(self, e):
         self.timer.stop()
+        self.hud_timer.stop()
         self.overlay.close()
         if self.synthetic_window is not None:
             self.synthetic_window.close()

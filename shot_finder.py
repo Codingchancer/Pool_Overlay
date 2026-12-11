@@ -27,6 +27,7 @@ A visual aid only: nothing here sends input to the game.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -320,17 +321,71 @@ def practice_targets(balls, eight=None) -> list[int]:
     return rest if rest else list(range(len(balls)))
 
 
+def game_targets(balls, eight=None, hud=None, looks=None) -> list[int] | None:
+    """Which balls may be recommended, from the game's top bar
+    (``hud_reader.Hud``); None: recommend nothing now.
+
+    Practice (or no bar read): every ball but the 8, the 8 once last. A
+    two-player game: nothing on the other player's turn or when the turn is
+    not read; on an open table every ball but the 8; with the group cleared
+    only the 8; with a group (solids or stripes) only the balls surely the
+    player's (``ball_identity.my_balls`` from the balls' ``looks``: colour
+    and white matched to the numbers the bar lists), nothing when that
+    cannot be told."""
+    if hud is None or hud.mode != "match":
+        return practice_targets(balls, eight)
+    if hud.turn != "me":
+        return None
+    group = hud.my_group
+    if group == "eight":
+        if eight is None:
+            return None
+        found = [i for i, b in enumerate(balls) if math.hypot(b[0] - eight[0], b[1] - eight[1]) <= b[2] * .5]
+        return found or None
+    if group == "open":
+        # The 8 is never a target here, even when it is the only ball found.
+        rest = [i for i, b in enumerate(balls)
+                if eight is None or math.hypot(b[0] - eight[0], b[1] - eight[1]) > b[2] * .5]
+        return rest or None
+    if group in ("solids", "stripes"):
+        from ball_identity import my_balls
+        mine = my_balls(balls, looks, hud)
+        return mine or None
+    return None
+
+
+def recommend_allowed(hud, practice: bool, game: bool) -> bool:
+    """Whether to recommend at all: in practice with its switch on, in a
+    two-player game only with the game switch on (the player turns it on for a
+    game against a friend or a bot; the screen cannot tell that from a ranked
+    game), and with the bar not read only with the game switch on."""
+    mode = hud.mode if hud is not None else None
+    if mode == "practice":
+        return practice
+    return game
+
+
 class ShotAdvisor:
-    """Recommendations for the overlay, worked out again only when the balls
-    or the cue ball moved (``MOVE_PX``); the lining up is checked every frame."""
+    """Recommendations for the overlay, worked out again only when the balls,
+    the cue ball (``MOVE_PX``) or the balls that may be potted changed; the
+    lining up is checked every frame.
+
+    While the game draws its aim line the balls are still and it is a shot.
+    Without it (games where the pocket is called first: no aim line until it
+    is; or the balls still rolling) the balls must have stayed put for
+    ``STILL_SECONDS`` first: the turn read from the top bar can lag the
+    balls stopping by up to a second (two readings half a second apart)."""
 
     MOVE_PX = 2.0
+    STILL_SECONDS = 1.5
 
     def __init__(self):
         self.reset()
 
     def reset(self):
         self._key = None
+        self._since = 0.0
+        self._targets = None
         self._shots: list[Recommendation] = []
 
     def _same(self, key) -> bool:
@@ -339,8 +394,11 @@ class ShotAdvisor:
         return all(math.hypot(a[0] - b[0], a[1] - b[1]) <= self.MOVE_PX
                    for a, b in zip(key[1], self._key[1]))
 
-    def update(self, detection) -> list[Recommendation]:
-        """The shots to draw for this detection (empty without a cue ball)."""
+    def update(self, detection, hud=None, now: float | None = None) -> list[Recommendation]:
+        """The shots to draw for this detection (empty without a cue ball,
+        when the top bar ``hud`` says it is not the player's shot, or with no
+        aim line before the balls have been still ``STILL_SECONDS``)."""
+        now = time.monotonic() if now is None else now
         if detection.table is None or detection.cue is None or not detection.balls:
             return []
         cue = detection.cue
@@ -348,7 +406,14 @@ class ShotAdvisor:
                  if b[3] != "cue" and math.hypot(b[0] - cue[0], b[1] - cue[1]) > cue[2] * .5]
         key = (tuple(detection.table), [tuple(cue[:2])] + sorted((b[0], b[1]) for b in balls))
         if not self._same(key):
-            self._key = key
-            eight = getattr(detection, "eight", None)
-            self._shots = find_shots(detection.table, cue, balls, practice_targets(balls, eight))
-        return lined_up(self._shots, cue, detection.ghost, detection.target)
+            self._key, self._since, self._targets = key, now, None
+        # Still rolling: no shots, and no work telling the balls apart.
+        if not getattr(detection, "aim_segments", None) and now - self._since < self.STILL_SECONDS:
+            return []
+        targets = game_targets(balls, getattr(detection, "eight", None), hud, getattr(detection, "ball_looks", None))
+        if targets is None:
+            return []
+        if targets != self._targets:
+            self._targets = targets
+            self._shots = find_shots(detection.table, cue, balls, targets)
+        return lined_up(self._shots, cue, getattr(detection, "ghost", None), getattr(detection, "target", None))
