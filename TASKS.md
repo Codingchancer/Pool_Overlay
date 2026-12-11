@@ -20,6 +20,7 @@ Border rules:
 ## In progress
 | Task | Area | Who | Branch |
 |---|---|---|---|
+| Shot recommender, step 2: read the top bar (practice or two-player, whose turn, which balls each player has left) and recommend only on your turn and your balls | detector (new `hud_reader.py`; + the strip grab in `overlay.py`, `tracking.py`, `analysis_process.py` with the user's OK) | Jartartarta | `jartartarta/hud-reader` |
 | Chained paths: a path off cushions into another ball shows where that ball goes (up to 2 hits after the first contact) | detector (+ drawing in `capture.py`, `tracking.py` with the user's OK) | Jartartarta | `jartartarta/chained-paths` |
 
 ## Next — Jartartarta (detector / precision)
