@@ -2,6 +2,8 @@
 import math
 import os
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -87,6 +89,23 @@ class StraightPotTest(unittest.TestCase):
             self.assertTrue(check.pots(shot.window[0] + 1e-3) and check.pots(shot.window[1] - 1e-3))
             self.assertFalse(check.pots(shot.window[0] - .02) and check.pots(shot.window[1] + .02))
 
+    def test_shallow_pot_past_the_near_jaw_is_offered(self):
+        """A ball going into a corner at ~16 deg to the cushion drops only when
+        sent past the near jaw, not along the line to the pocket's centre (the
+        user's black table: the one shot there was never offered)."""
+        px, py = _pocket(TABLE, 2)
+        ball = (566.0, 250.0, R)
+        cue = (196.0, 402.0, R)
+        ux, uy = shot_finder._unit(px - ball[0], py - ball[1])
+        self.assertFalse(ball_drops(ball[:2], (ux, uy), 2, TABLE, R, []))   # the centre line: the jaw
+        shots = [s for s in find_shots(TABLE, cue, [ball], radius=R, show=10) if s.pocket_index == 2]
+        self.assertEqual(len(shots), 1)
+        check = shot_finder._Shot(TABLE, cue[:2], [ball], 0, 2, R)
+        self.assertTrue(check.pots(shots[0].aim_deg))
+        _, direction, _, _ = check.contact(shots[0].aim_deg)
+        self.assertTrue(ball_drops(ball[:2], direction, 2, TABLE, R, []))
+        self.assertGreater(shots[0].chance, shot_finder.MIN_CHANCE)
+
     def test_shots_are_ranked_best_first(self):
         scene = fake_game.random_scene(7, "scatter")
         balls = [(*scene.balls[n], scene.radius) for n in sorted(scene.balls)]
@@ -112,6 +131,138 @@ class TargetsAndLiningUpTest(unittest.TestCase):
         aim = math.radians(shot.window[1] + 1.0)
         far = (cue[0] + 400 * math.cos(aim), cue[1] + 400 * math.sin(aim))
         self.assertFalse(lined_up([shot], cue, far, ball)[0].lined_up)
+
+
+def _still_layout(seed=5):
+    """A practice layout as the detector gives it, with no aim line (the game
+    asks for the pocket to be called first): (table, cue, balls)."""
+    scene = fake_game.random_scene(seed)
+    _, truth = fake_game.render(scene)
+    r = truth.radius
+    cue = (*truth.cue, r)
+    balls = [(x, y, r, "ball") for x, y in truth.balls.values() if (x, y) != tuple(truth.cue)]
+    return tuple(int(v) for v in truth.table), cue, balls
+
+
+def _seen(table, cue, balls):
+    return SimpleNamespace(table=table, cue=cue, balls=[(*cue, "cue")] + list(balls), aim_segments=None,
+                           ghost=None, target=None, eight=None, ball_looks=None)
+
+
+class StillBallsTest(unittest.TestCase):
+    """Without an aim line the shots wait until the balls stood still
+    ``STILL_SECONDS``; the app then runs a full detection about every half
+    second, and on the stream those differ a little."""
+
+    def test_stream_noise_keeps_the_shots_shown(self):
+        table, cue, balls = _still_layout()
+        r = cue[2]
+        rng = np.random.default_rng(3)
+        advisor = ShotAdvisor()
+        shown = []
+        for i in range(12):
+            # Measured between detections of a still layout on the stream
+            # (the user's frames): table 0-1 px, balls up to 0.53 radii apart.
+            t = tuple(v + int(rng.integers(-1, 2)) for v in table)
+            moved = []
+            for x, y, br, kind in balls:
+                a, d = rng.uniform(0, 2 * math.pi), rng.uniform(0, .27 * r)
+                moved.append((x + d * math.cos(a), y + d * math.sin(a), br, kind))
+            seen_cue = cue
+            if i == 6:      # a false ball for one detection
+                moved.append((t[0] + 40.0, t[1] + 40.0, r, "ball"))
+            if i == 8:      # another ball taken for the cue ball once
+                seen_cue = (*moved[0][:2], r)
+                moved[0] = (*cue[:2], r, "ball")
+            shown.append(advisor.update(_seen(t, seen_cue, moved), None, now=i * .5))
+        wait = math.ceil(ShotAdvisor.STILL_SECONDS / .5)
+        self.assertEqual(shown[:wait], [[]] * wait)
+        self.assertTrue(all(shown[wait:]), [len(s) for s in shown])
+        # The same shots throughout, not shifted with each detection's noise.
+        self.assertTrue(all(s == shown[wait] for s in shown[wait:]))
+
+    def test_a_rolling_ball_holds_them_back(self):
+        table, cue, balls = _still_layout()
+        r = cue[2]
+        advisor = ShotAdvisor()
+        for i in range(8):
+            rolled = [(balls[0][0] + i * r, *balls[0][1:])] + balls[1:]
+            self.assertEqual(advisor.update(_seen(table, cue, rolled), None, now=i * .5), [], i)
+        # Stopped at 3.5 s: shown once it stood still long enough.
+        stopped = 3.5
+        self.assertEqual(advisor.update(_seen(table, cue, rolled), None, now=stopped + ShotAdvisor.STILL_SECONDS - .1), [])
+        self.assertTrue(advisor.update(_seen(table, cue, rolled), None, now=stopped + ShotAdvisor.STILL_SECONDS))
+
+    def test_the_cue_ball_placed_elsewhere_starts_the_wait_again(self):
+        table, cue, balls = _still_layout()
+        advisor = ShotAdvisor()
+        advisor.update(_seen(table, cue, balls), None, now=0.0)
+        self.assertTrue(advisor.update(_seen(table, cue, balls), None, now=2.0))
+        placed = (cue[0] + 4 * cue[2], cue[1], cue[2])
+        self.assertEqual(advisor.update(_seen(table, placed, balls), None, now=2.5), [])
+
+
+REAL_FRAME = Path(__file__).resolve().parents[1] / "outputs" / "bad" / "black-call-pocket" / "screen.webp"
+
+
+@unittest.skipUnless(REAL_FRAME.exists(), "the user's black-table frame (outputs/bad/black-call-pocket) is not here")
+class RealGameFrameTest(unittest.TestCase):
+    """The user's game on the black table (2026-12-12): the game asks for the
+    pocket to be called (no aim line), the bar says it is the player's turn
+    with solids 2 3 4 5 7 left, and nothing was recommended. The one clear pot
+    is the 3 into the top-right corner, sent past the near jaw."""
+
+    @classmethod
+    def setUpClass(cls):
+        import cv2
+        from hud_reader import read_hud
+
+        cls.frame = cv2.imread(str(REAL_FRAME))
+        tx, ty, tw, th = main.detect(cls.frame).table
+        # What the live app analyses: the guide's area, the table + 6%.
+        x0, y0 = max(0, int(tx - tw * .06)), max(0, int(ty - th * .06))
+        x1 = min(cls.frame.shape[1], int(tx + tw * 1.06))
+        y1 = min(cls.frame.shape[0], int(ty + th * 1.06))
+        cls.origin, cls.area = (x0, y0), cls.frame[y0:y1, x0:x1]
+        cls.detection = main.detect(cls.area)
+        table = cls.detection.table
+        cls.hud = read_hud(cls.frame, (table[0] + x0, table[1] + y0, table[2], table[3]))
+
+    def _three(self, shots):
+        x0, y0 = self.origin
+        return [s for s in shots if s.pocket_index == 2
+                and math.hypot(s.ball[0] + x0 - 1018, s.ball[1] + y0 - 458) < s.ball[2]]
+
+    def test_the_bar_and_the_balls_are_read(self):
+        self.assertEqual((self.hud.mode, self.hud.turn, self.hud.my_group), ("match", "me", "solids"))
+        self.assertIsNotNone(self.detection.cue)
+        self.assertFalse(self.detection.aim_segments)
+
+    def test_the_three_is_recommended(self):
+        advisor = ShotAdvisor()
+        self.assertEqual(advisor.update(self.detection, self.hud, now=0.0), [])   # waits for still balls
+        shots = advisor.update(self.detection, self.hud, now=ShotAdvisor.STILL_SECONDS)
+        self.assertTrue(self._three(shots), shots)
+
+    def test_shown_through_stream_noise(self):
+        """Detections of copies with the stream's noise (a sub-pixel shift,
+        noise, JPEG), half a second apart: the shots show once the wait is
+        over and stay."""
+        import cv2
+
+        rng = np.random.default_rng(1)
+        advisor = ShotAdvisor()
+        shown = []
+        for i in range(6):
+            dx, dy = rng.uniform(-.5, .5, 2)
+            moved = cv2.warpAffine(self.area, np.float32([[1, 0, dx], [0, 1, dy]]),
+                                   (self.area.shape[1], self.area.shape[0]), flags=cv2.INTER_LINEAR,
+                                   borderMode=cv2.BORDER_REPLICATE)
+            noisy = np.clip(moved.astype(np.float32) + rng.normal(0, 2.0, moved.shape), 0, 255).astype(np.uint8)
+            _, jpeg = cv2.imencode(".jpg", noisy, [cv2.IMWRITE_JPEG_QUALITY, int(rng.integers(70, 92))])
+            shown.append(advisor.update(main.detect(cv2.imdecode(jpeg, cv2.IMREAD_COLOR)), self.hud, now=i * .5))
+        wait = math.ceil(ShotAdvisor.STILL_SECONDS / .5)
+        self.assertTrue(all(self._three(s) for s in shown[wait:]), [len(s) for s in shown])
 
 
 class SyntheticTablesTest(unittest.TestCase):
