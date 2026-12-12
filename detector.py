@@ -1247,12 +1247,16 @@ def separate_cue_stick_detections(
     ``rings_only``: drop only circles smaller than a ball centred on the axis
     (rings and joints), keeping every other circle near the stick (the
     ball-under-the-stick test is for a fresh look, not for a small
-    correction of the axis).
+    correction of the axis). A full-size circle off the axis boxed in by
+    other balls is judged on the rim between them (``boxed_rim_open``).
+    On a fresh look a ball under the stick beside a dropped circle (a joint
+    lying across it) is looked for and added (``balls_beside_stick_rings``).
     """
     cx, cy, cr = cue
     ux, uy = aim
     typical_r = float(np.median([b[2] for b in balls])) if balls else float(cr)
     kept = []
+    dropped = []
     for bx, by, br, kind in balls:
         if kind == "cue" or (bx, by, br) == (cx, cy, cr) or (confirmed and (bx, by) in confirmed):
             kept.append((bx, by, br, kind))
@@ -1280,12 +1284,14 @@ def separate_cue_stick_detections(
                 continue
             if (axis_rule and across <= typical_r * STICK_AXIS_SHARE and not full_and_rimmed
                     and not _wider_than_stick(distance, bx - offset[0], by - offset[1], ux, uy, typical_r)):
+                dropped.append((bx, by, br, kind))
                 continue
             # A grey metal body (barely saturated, mid brightness, not white)
             # on the stick's axis is one of its joints: no ball looks like
             # that (the 8 is dark, the cue ball and stripes mostly white).
             sat, val, white = (body or {}).get((bx, by), (255.0, 0.0, 0.0))
             if across <= typical_r * STICK_AXIS_SHARE and sat < 60 and 50 < val < 175 and white < .3:
+                dropped.append((bx, by, br, kind))
                 continue
             if rings_only:
                 kept.append((bx, by, br, kind))
@@ -1294,13 +1300,204 @@ def separate_cue_stick_detections(
             # circle shrunk by the stick, must not be lost on size alone.)
             ball_like = (rim_open is not None and rim_open.get((bx, by), 0.0) >= STICK_BALL_RIM
                          and (br >= typical_r * STICK_BALL_SIZE or not axis_rule))
+            if (not ball_like and rim_open is not None and distance is not None and br >= typical_r * STICK_BALL_SIZE
+                    and across > typical_r * STICK_AXIS_SHARE):
+                # Boxed in by a rack its neighbours hide most of its rim: judge
+                # the rim that does not touch them (``boxed_rim_open``).
+                # (A gap in a rack under the stick shows cloth in its middle.)
+                ball_like = (boxed_rim_open(distance, bx - offset[0], by - offset[1], br,
+                                            [(qx - offset[0], qy - offset[1], qr) for qx, qy, qr, _ in balls
+                                             if (qx, qy) != (bx, by)], typical_r) >= STICK_BALL_RIM
+                             and middle_not_cloth(distance, bx - offset[0], by - offset[1], br) >= STICK_BESIDE_CORE)
             if ball_like and distance is not None:
                 width = stick_half_width(distance, bx - offset[0], by - offset[1], ux, uy, br)
                 ball_like = width is None or width < typical_r * STICK_WIDTH_SHARE
             if not ball_like:
+                dropped.append((bx, by, br, kind))
                 continue
         kept.append((bx, by, br, kind))
+    if dropped and distance is not None and not rings_only:
+        kept += balls_beside_stick_rings(dropped, kept, cue, aim, distance, offset, typical_r, rim_open, body)
     return kept
+
+
+# A ball under the stick with one of its joints lying across it is only
+# proposed as the joint (circle finding keeps one of two circles closer
+# than ~1.8 radii), and the joint is rightly dropped. Beside each circle the
+# filter drops, a ball-sized circle is fitted along the stick's axis
+# (centres STICK_BESIDE_STEPS radii from it, the fit reaching
+# STICK_BESIDE_REACH radii and kept STICK_BESIDE_MIN radii from it, then
+# let settle on the ball's rim within STICK_BESIDE_SETTLE; beside a joint
+# the rim on the joint is left out of that fit, its edge pulled the circle
+# 0.5 radii off). It is a ball when non-cloth shows on both sides of
+# the stick at it, the stick beside it is narrower than a ball
+# (``stick_half_width``), at least STICK_BESIDE_RIM of its rim is a clear
+# edge to cloth, STICK_BESIDE_CORE of its middle is not cloth, and:
+# - its centre lies at least STICK_JOINT_CLEAR radii from every dropped
+#   circle that is colourless (a joint: grey metal, saturation below
+#   STICK_JOINT_SAT; closer, it is the joint again (0.09-0.36 radii on
+#   the sweeps; a ball under a joint 0.52, seed 40022), which with its dark
+#   outline and shadow passes for a ball-sized circle: on the black cloth
+#   its halo even gives it a clear rim). A coloured dropped circle can be
+#   the ball itself, shrunk by the joint across it (seed 40015 on green):
+#   the ball found stays on it (STICK_SAME_BALL);
+# - at least STICK_BESIDE_BEYOND of its rim beyond the dropped circle and
+#   off the stick (STICK_BESIDE_BAND radii from its axis) is a clear edge:
+#   a circle fitted round a joint has cloth inside there.
+# Synthetic seed 40015 (the stripe 11 under a joint), 15 cloths: fits
+# 0.03-0.19 radii from the ball, rim beyond the joint 0.81-1.0; circles
+# found beside joints with no ball under them on the sweeps: 0.13-0.51.
+STICK_BESIDE_STEPS = (.6, .9, 1.2)
+STICK_BESIDE_REACH = .3
+STICK_BESIDE_SETTLE = .5
+STICK_BESIDE_MIN = .6
+STICK_JOINT_CLEAR = .45
+STICK_BESIDE_RIM = .55
+STICK_BESIDE_CORE = .9
+STICK_BESIDE_BEYOND = .7
+STICK_BESIDE_BAND = .45
+STICK_JOINT_SAT = 60
+# A coloured dropped circle is the ball itself (shrunk by a joint across
+# it, or off its centre): the ball found must stay within this many radii
+# of it (sweeps 0.19-0.65; a real frame: 1.5 from a small coloured jewel on
+# the stick, a circle on the stick's ornaments).
+STICK_SAME_BALL = .8
+# A circle dropped from the stick that is larger than a ball is a wide part
+# of it (the real ornate stick over the black table: 1.15-1.21 radii, with
+# circles found beside it on its ornaments), not a joint over a ball
+# (0.75-1.0 on the sweeps): no ball is looked for beside it.
+STICK_BESIDE_RING_MAX = 1.1
+
+
+def _ball_under_stick(distance: np.ndarray, fx: float, fy: float, offset: tuple[int, int], cue, aim,
+                      r: float, balls, ring, joints) -> float | None:
+    """Rim share of a ball-sized circle at ROI (fx, fy) when it passes the
+    STICK_BESIDE_* tests for a ball under the stick beside the dropped
+    circle ``ring`` (frame pixels, (x, y, r)), else None. ``balls``: found
+    balls it must not overlap; ``joints``: colourless dropped circles it
+    must not sit on (frame pixels)."""
+    ux, uy = aim
+    cx, cy, cr = cue
+    h, w = distance.shape[:2]
+    if not (r <= fx < w - r and r <= fy < h - r):
+        return None
+    gx, gy = fx + offset[0], fy + offset[1]
+    # Behind the cue ball, on the stick's line (not the struck ball).
+    if -((gx - cx) * ux + (gy - cy) * uy) < cr * 1.35:
+        return None
+    if any(np.hypot(gx - b[0], gy - b[1]) < r * 1.6 for b in balls):
+        return None
+    if any(np.hypot(gx - j[0], gy - j[1]) < r * STICK_JOINT_CLEAR for j in joints):
+        return None
+    if not _wider_than_stick(distance, fx, fy, ux, uy, r):
+        return None
+    width = stick_half_width(distance, fx, fy, ux, uy, r)
+    if width is not None and width >= r * STICK_WIDTH_SHARE:
+        return None
+    rim = rim_open_fraction(distance, fx, fy, r)
+    if rim < STICK_BESIDE_RIM:
+        return None
+    if middle_not_cloth(distance, fx, fy, r) < STICK_BESIDE_CORE:
+        return None
+    # The rim beyond the dropped circle and off the stick.
+    cos, sin = np.cos(_RIM_ANGLES), np.sin(_RIM_ANGLES)
+    px, py = gx + r * cos, gy + r * sin
+    beyond = ((np.hypot(px - ring[0], py - ring[1]) > ring[2] + r * .15)
+              & (np.abs((px - cx) * uy - (py - cy) * ux) > r * STICK_BESIDE_BAND))
+    if beyond.sum() < 12:
+        return None
+    outside = cv2.remap(distance, (fx + (r + 3) * cos[beyond]).astype(np.float32)[None],
+                        (fy + (r + 3) * sin[beyond]).astype(np.float32)[None], cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_REPLICATE)[0]
+    inner = cv2.remap(distance, (fx + (r - 3) * cos[beyond]).astype(np.float32)[None],
+                      (fy + (r - 3) * sin[beyond]).astype(np.float32)[None], cv2.INTER_LINEAR,
+                      borderMode=cv2.BORDER_REPLICATE)[0]
+    if float(np.mean(inner - outside > 8)) < STICK_BESIDE_BEYOND:
+        return None
+    return rim
+
+
+def _refit_beside_disc(distance: np.ndarray, cx: float, cy: float, r: float, jx: float, jy: float, jr: float,
+                       reach: float) -> tuple[float, float]:
+    """Best centre for a circle of radius ``r`` within ``reach`` of (cx, cy),
+    scored like ``_rim_scores`` but only on the rim outside the disc at
+    (jx, jy) of radius ``jr`` (a joint lying across the ball: its edge
+    pulled the fit, 0.5 radii off on synthetic seed 40022)."""
+    cos, sin = np.cos(_RIM_ANGLES), np.sin(_RIM_ANGLES)
+    best, best_score = (cx, cy), None
+    for step, span in ((1.0, reach), (.25, 1.5)):
+        offsets = np.arange(-span, span + 1e-6, step)
+        for px in best[0] + offsets:
+            for py in best[1] + offsets:
+                clear = np.hypot(px + r * cos - jx, py + r * sin - jy) > jr + 2
+                if clear.sum() < len(cos) // 4:
+                    continue
+                xs = np.concatenate([px + (r - 1.5) * cos[clear], px + (r + 1.5) * cos[clear]])
+                ys = np.concatenate([py + (r - 1.5) * sin[clear], py + (r + 1.5) * sin[clear]])
+                values = cv2.remap(distance, xs[None].astype(np.float32), ys[None].astype(np.float32),
+                                   cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[0]
+                n = int(clear.sum())
+                value = float((values[:n] - values[n:]).mean())
+                if best_score is None or value > best_score:
+                    best_score, found = value, (float(px), float(py))
+        if best_score is None:
+            return cx, cy
+        best = found
+    return best
+
+
+def balls_beside_stick_rings(dropped, kept, cue, aim, distance: np.ndarray, offset: tuple[int, int],
+                             typical_r: float, rim_open: dict | None = None,
+                             body: dict | None = None) -> list[tuple[int, int, int, str]]:
+    """Balls lying under the stick beside the circles ``dropped`` as its
+    rings (see STICK_BESIDE_*), in frame pixels; ``kept`` are the balls that
+    stay, ``body`` the (saturation, value, white share) measured inside
+    circles (a circle without one counts as colourless). Each ball found
+    gets its rim share in ``rim_open`` so a later pass of the stick filter
+    keeps it."""
+    ux, uy = aim
+    smooth = cv2.GaussianBlur(distance, (0, 0), 1.0)
+    found: list[tuple[int, int, int, str]] = []
+    r = float(typical_r)
+    joints = [d for d in dropped if (body or {}).get((d[0], d[1]), (0.0, 0.0, 0.0))[0] < STICK_JOINT_SAT]
+    for ring in dropped:
+        if ring[2] > r * STICK_BESIDE_RING_MAX:
+            continue
+        lx, ly = ring[0] - offset[0], ring[1] - offset[1]
+        fits = []
+        for sign in (-1, 1):
+            for step in STICK_BESIDE_STEPS:
+                fx, fy = refit_centre(smooth, lx + sign * step * r * ux, ly + sign * step * r * uy, r,
+                                      reach=r * STICK_BESIDE_REACH)
+                if np.hypot(fx - lx, fy - ly) >= r * STICK_BESIDE_MIN:
+                    fits.append((float(_rim_scores(smooth, np.array([[fx, fy]]), r)[0]), fx, fy))
+        # Best rim first; the first that passes (beside a joint the stick
+        # reads wider at the best fit now and then: seed 40015 on lime).
+        for _, fx, fy in sorted(fits, reverse=True):
+            rim = _ball_under_stick(distance, fx, fy, offset, cue, aim, r, list(kept) + found, ring, joints)
+            if rim is not None:
+                break
+        else:
+            continue
+        # The steps along the axis only start the fit: let it settle on the
+        # ball's own rim (seed 40015 on green: the dropped circle was the
+        # ball itself, shrunk by the joint; from 1.2 radii along the axis
+        # the fit stopped half a radius short).
+        if ring in joints:
+            sx, sy = _refit_beside_disc(smooth, fx, fy, r, ring[0] - offset[0], ring[1] - offset[1], ring[2],
+                                        reach=r * STICK_BESIDE_SETTLE)
+        else:
+            sx, sy = refit_centre(smooth, fx, fy, r, reach=r * STICK_BESIDE_SETTLE)
+        settled = _ball_under_stick(distance, sx, sy, offset, cue, aim, r, list(kept) + found, ring, joints)
+        if settled is not None:
+            fx, fy, rim = sx, sy, settled
+        if ring not in joints and np.hypot(fx + offset[0] - ring[0], fy + offset[1] - ring[1]) > r * STICK_SAME_BALL:
+            continue
+        ball = (int(round(fx + offset[0])), int(round(fy + offset[1])), int(round(r)), "ball")
+        found.append(ball)
+        if rim_open is not None:
+            rim_open[ball[:2]] = rim
+    return found
 
 
 def separate_cue_overlap_detections(
@@ -3161,6 +3358,57 @@ def _rim_scores(distance: np.ndarray, centres: np.ndarray, radius: float) -> np.
                        borderMode=cv2.BORDER_REPLICATE)
     n = len(_RIM_ANGLES)
     return (values[:, :n] - values[:, n:]).mean(axis=1)
+
+
+def middle_not_cloth(distance: np.ndarray, cx: float, cy: float, r: float) -> float:
+    """Share of the circle's middle (0.62 radii) that is not cloth on the
+    cloth-distance image."""
+    ys, xs = np.mgrid[-int(r):int(r) + 1, -int(r):int(r) + 1]
+    disc = xs ** 2 + ys ** 2 <= (r * .62) ** 2
+    inside = cv2.remap(distance, (cx + xs[disc]).astype(np.float32)[None], (cy + ys[disc]).astype(np.float32)[None],
+                       cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[0]
+    return float(np.mean(inside > 8))
+
+
+# A ball boxed in by a rack shows a clear edge to the cloth only between its
+# neighbours; ``boxed_rim_open`` judges that part, and only when at least
+# this share of the rim lies there. Synthetic seed 40025 (ball 7 in a rack
+# beside the stick's axis, 9 cloths): whole rim 0.18-0.47 open, the rim
+# between its neighbours (18-51% of it) 0.5-0.96; circles on gaps in a rack
+# under the stick 0.32-0.52, and those are also told by their middle: 0.64-0.70
+# not cloth (balls 0.98-1.0; STICK_BESIDE_CORE).
+BOXED_RIM_FREE = .15
+# Balls never overlap: a circle whose centre lies closer than this share of
+# a ball's diameter to a found ball is not a ball boxed in beside it (real
+# frames: circles on the stick's ornaments 1.29 and 1.5 radii from a ball;
+# packed balls lie ~2 apart).
+BOXED_OVERLAP = .85
+
+
+def boxed_rim_open(distance: np.ndarray, cx: float, cy: float, r: float, others,
+                   typical: float | None = None) -> float:
+    """``rim_open_fraction`` over the rim points that do not touch a ball of
+    ``others`` ((x, y, r), same pixels as ``distance``); 0 when no ball
+    touches it (nothing boxes it in: the whole rim is the test), less than
+    BOXED_RIM_FREE of the rim is left, or one of them overlaps it: closer
+    than BOXED_OVERLAP ball diameters (``typical`` radius, default ``r``)."""
+    cos, sin = np.cos(_RIM_ANGLES), np.sin(_RIM_ANGLES)
+    ox, oy = cx + (r + 3) * cos, cy + (r + 3) * sin
+    free = np.ones(len(_RIM_ANGLES), bool)
+    for qx, qy, qr in others:
+        apart = np.hypot(qx - cx, qy - cy)
+        if apart < 2 * (typical or r) * BOXED_OVERLAP:
+            return 0.0
+        if apart < r + qr + 4:
+            free &= np.hypot(ox - qx, oy - qy) > qr + 1
+    if free.all() or free.mean() < BOXED_RIM_FREE:
+        return 0.0
+    outside = cv2.remap(distance, ox[None].astype(np.float32), oy[None].astype(np.float32), cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_REPLICATE)[0]
+    inside = cv2.remap(distance, (cx + (r - 3) * cos)[None].astype(np.float32),
+                       (cy + (r - 3) * sin)[None].astype(np.float32), cv2.INTER_LINEAR,
+                       borderMode=cv2.BORDER_REPLICATE)[0]
+    return float(np.mean((inside - outside > 8)[free]))
 
 
 def rim_open_fraction(distance: np.ndarray, cx: float, cy: float, r: float) -> float:
@@ -5742,7 +5990,9 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
                     else felt_distance_image(roi, cv2.cvtColor(roi, cv2.COLOR_BGR2HSV), as_float=True),
                     offset=(x, y), body={(c[0], c[1]): (c[3], c[4], c[5]) for c in cue_candidates},
                     confirmed=confirmed_balls, white_cloth=white_cloth is not None, rings_only=not fresh)
-                if len(filtered) != len(balls):
+                # (Not only a count: one circle dropped and a ball found
+                # under the stick beside it is a change too.)
+                if filtered != balls:
                     return filtered, predict_shot(roi, table, filtered, cue[:3], frame=frame)
             return balls, shot
 
