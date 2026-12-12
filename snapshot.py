@@ -84,6 +84,8 @@ def describe(detection, hud=None, **extra) -> dict:
             "power_percent": detection.power_percent,
             "recommendations": [
                 {"ball": r.ball, "pocket": getattr(r, "pocket_index", None),
+                 "kind": getattr(r, "kind", None), "first": getattr(r, "first", None),
+                 "cushion": getattr(r, "cushion", None),
                  "chance": getattr(r, "chance", None), "cut_deg": getattr(r, "cut_deg", None),
                  "lined_up": getattr(r, "lined_up", None)}
                 for r in (detection.recommendations or [])],

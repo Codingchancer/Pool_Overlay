@@ -32,7 +32,8 @@ class SnapshotFilesTest(unittest.TestCase):
     def test_saves_pictures_and_what_was_detected(self):
         shot = Recommendation(ball=(np.float64(300.5), 200.0, 15.0), pocket=(10.0, 10.0), pocket_index=0,
                               ghost=(280.0, 190.0), aim_deg=200.0, window=(199.0, 201.0), cut_deg=12.0,
-                              chance=.9, scratch=False, lined_up=True)
+                              chance=.9, scratch=False, lined_up=True, kind="combo",
+                              first=(np.float64(330.0), 180.0, 15.0))
         detection = Detection(table=(10, 10, 600, 300), balls=[(np.int64(300), 200, 15, "ball")],
                               cue=(100, 100, 15), aim_segments=[((1, 1), (2, 2))], recommendations=[shot],
                               note="Aim found")
@@ -46,6 +47,8 @@ class SnapshotFilesTest(unittest.TestCase):
         self.assertEqual(saved["detection"]["table"], [10, 10, 600, 300])
         self.assertTrue(saved["detection"]["aim_found"])
         self.assertEqual(saved["detection"]["recommendations"][0]["ball"], [300.5, 200.0, 15.0])
+        self.assertEqual(saved["detection"]["recommendations"][0]["kind"], "combo")
+        self.assertEqual(saved["detection"]["recommendations"][0]["first"], [330.0, 180.0, 15.0])
         self.assertEqual(saved["top_bar"]["turn"], "me")
         self.assertIn("solids", saved["top_bar"]["reads"])
         self.assertTrue((folder / "game.png").exists())
