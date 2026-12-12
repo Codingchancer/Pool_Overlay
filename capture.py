@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 from PySide6.QtCore import Qt, QPoint, QPointF, QRect, QRectF
-from PySide6.QtGui import QColor, QPainter, QPen, QFont, QImage, QGuiApplication
+from PySide6.QtGui import QColor, QPainter, QPen, QFont, QImage, QGuiApplication, QPolygonF
 
 from detector import Detection
 
@@ -200,9 +200,20 @@ def paint_guide(p: QPainter, d: Detection, width: int, height: int, adjusting: b
 
 def paint_recommendations(p: QPainter, d: Detection, ui_scale: float = 1.0, thick: float = 1.0):
     """Recommended shots, numbered best first: the ghost spot where the cue
-    ball must touch the ball (a ball-sized ring), the ball's line to the
-    pocket, a faint line from the cue ball, and the chance it goes in. The one
-    the game's aim lies on is green, and the others fade."""
+    ball must touch the first ball (a ball-sized ring), the potted ball's line
+    to the pocket (off its cushion in a bank), a faint line from the cue ball
+    (off its cushion in a kick), in a combination the first ball's line to
+    where it knocks the other in (a ring there too), and the chance it goes
+    in with the kind of shot. A kick's path from the cue ball is as strong as
+    the ball's, with a ring where it meets the cushion: there the game draws
+    its own ring when aimed at the cushion. The one the game's aim lies on is
+    green, and the others fade.
+
+    Drawn with ``CompositionMode_Source``: where lines cross (a shot's own,
+    another shot's, the guide's) the pixel is the last line's, never the
+    sum, so the layer stays as see-through as one line and the capture's
+    un-blending (``remove_overlay``) stays exact. The best is drawn last, and
+    each shot's faint lines before its strong ones."""
     shots = getattr(d, "recommendations", None) or []
     if not shots or d.cue is None:
         return
@@ -213,26 +224,49 @@ def paint_recommendations(p: QPainter, d: Detection, ui_scale: float = 1.0, thic
     p.setFont(font)
     p.setBrush(Qt.BrushStyle.NoBrush)
     cx, cy = d.cue[0], d.cue[1]
+
+    def line(points):
+        p.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
+
+    p.save()
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
     for rank, shot in reversed(list(enumerate(shots))):
         share = RECOMMEND_ALPHA_BEST if (shot.lined_up or (rank == 0 and not any_on)) else RECOMMEND_ALPHA_OTHER
         colour = QColor(*(RECOMMEND_ON_COLOUR if shot.lined_up else RECOMMEND_COLOUR), round(GUIDE_ALPHA * share))
         faint = QColor(colour)
         faint.setAlpha(round(GUIDE_ALPHA * share * .5))
         gx, gy = shot.ghost
-        bx, by, br = shot.ball
-        px, py = shot.pocket
-        p.setPen(QPen(faint, 1.5 * ui_scale * thick, Qt.PenStyle.DotLine))
-        p.drawLine(QPointF(cx, cy), QPointF(gx, gy))
+        fx, fy, fr = getattr(shot, "first", None) or shot.ball
+        kind = getattr(shot, "kind", "straight")
+        # The cue ball's path from where it lies now (the shots stay while it
+        # only jitters), by its cushion in a kick.
+        cue_path = [(cx, cy)] + list(getattr(shot, "cue_path", ())[1:-1]) + [(gx, gy)]
+        ball_path = getattr(shot, "ball_path", ()) or (shot.ball[:2], shot.pocket)
+        first_path = getattr(shot, "first_path", ())
+        kick = kind == "kick" and len(cue_path) > 2
+        if first_path:
+            p.setPen(QPen(faint, 1.5 * ui_scale * thick, Qt.PenStyle.DashLine))
+            p.drawEllipse(QPointF(*first_path[-1]), fr, fr)
+        p.setPen(QPen(colour if kick else faint, 1.5 * ui_scale * thick, Qt.PenStyle.DotLine))
+        line(cue_path)
         p.setPen(QPen(colour, 2.5 * ui_scale * thick, Qt.PenStyle.DashLine))
-        p.drawLine(QPointF(bx, by), QPointF(px, py))
+        line(ball_path)
+        if first_path:
+            line(first_path)
         p.setPen(QPen(colour, 2 * ui_scale * thick, Qt.PenStyle.DashLine))
-        p.drawEllipse(QPointF(gx, gy), br, br)
+        p.drawEllipse(QPointF(gx, gy), fr, fr)
+        if kick:
+            p.drawEllipse(QPointF(*cue_path[1]), fr, fr)
         p.setPen(QPen(colour, 1))
-        label = f"{rank + 1}  {round(100 * shot.chance)}%" + ("  scratch?" if shot.scratch else "")
+        percent = round(100 * shot.chance)
+        label = f"{rank + 1}  {percent}%" if percent >= 1 else f"{rank + 1}  <1%"
+        label += {"bank": "  bank", "kick": "  kick", "combo": "  combo"}.get(kind, "")
+        label += "  scratch?" if shot.scratch else ""
         # Beside the ghost, away from the ball it touches.
-        ox, oy = gx - bx, gy - by
+        ox, oy = gx - fx, gy - fy
         n = max(1e-6, (ox * ox + oy * oy) ** .5)
-        p.drawText(QPointF(gx + ox / n * br * 1.6 - 8 * ui_scale, gy + oy / n * br * 1.6 + 5 * ui_scale), label)
+        p.drawText(QPointF(gx + ox / n * fr * 1.6 - 8 * ui_scale, gy + oy / n * fr * 1.6 + 5 * ui_scale), label)
+    p.restore()
 
 
 def cushion_contacts(segments, table, radius: float):
