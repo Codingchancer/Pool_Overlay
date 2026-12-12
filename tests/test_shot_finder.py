@@ -14,7 +14,8 @@ from PySide6.QtWidgets import QApplication
 import fake_game
 import main
 import shot_finder
-from shot_finder import (ShotAdvisor, ball_drops, find_shots, lined_up, mouth_points, practice_targets)
+from shot_finder import (ShotAdvisor, ball_drops, find_placements, find_shots, lined_up, mouth_points,
+                         practice_targets)
 
 APP = QApplication.instance() or QApplication([])
 
@@ -247,6 +248,122 @@ class TargetsAndLiningUpTest(unittest.TestCase):
         self.assertFalse(lined_up([shot], cue, far, ball)[0].lined_up)
 
 
+def _frozen_layout():
+    """A ball 200 px from the top-right pocket with another frozen to it on
+    the far side of its line in (where the cue ball would have to touch it),
+    and balls on its lines to the other pockets but the bottom middle one."""
+    from detector import pocket_holes
+    holes = pocket_holes(TABLE)
+    px, py = holes[2][:2]
+    d = (-1 / math.sqrt(2), 1 / math.sqrt(2))
+    ball = (px + 200 * d[0], py + 200 * d[1], R)
+    behind = (ball[0] + 2 * R * d[0], ball[1] + 2 * R * d[1], R)
+    blockers = []
+    for i, (hx, hy, _) in enumerate(holes):
+        if i not in (2, 4):
+            n = math.hypot(hx - ball[0], hy - ball[1])
+            blockers.append((ball[0] + 5 * R * (hx - ball[0]) / n, ball[1] + 5 * R * (hy - ball[1]) / n, R))
+    return [ball, behind] + blockers
+
+
+class BallInHandTest(unittest.TestCase):
+    """After the other player's foul the cue ball may be put anywhere: where
+    to put it for the surest pot (``find_placements``)."""
+
+    def _one_ball(self):
+        px, py = _pocket(TABLE, 2)
+        return [(px - 300 / math.sqrt(2), py + 300 / math.sqrt(2), R)]
+
+    def test_the_cue_ball_is_put_where_the_ball_pots(self):
+        balls = self._one_ball()
+        shots = find_placements(TABLE, balls, radius=R)
+        self.assertTrue(shots)
+        best = shots[0]
+        self.assertEqual(best.pocket_index, 2)
+        self.assertTrue(shot_finder._spot_free(best.place, TABLE, balls, R))
+        self.assertEqual(best.cue_path[0], best.place)
+        self.assertTrue(_truth_pots(best, best.place, balls, 0))
+        # Off straight, so the cue ball does not follow the ball in.
+        self.assertFalse(best.scratch)
+        self.assertGreater(best.chance, .9)
+
+    def test_a_ball_whose_ghost_is_covered_goes_in_by_the_ball_frozen_to_it(self):
+        balls = _frozen_layout()
+        best = find_placements(TABLE, balls, targets=[0, 1], radius=R)[0]
+        self.assertEqual((best.kind, best.ball, best.first, best.pocket_index), ("combo", balls[0], balls[1], 2))
+        self.assertTrue(_truth_pots(best, best.place, balls, 0))
+        # The ball behind may not be hit first: off a cushion then.
+        self.assertEqual([s.kind for s in find_placements(TABLE, balls, targets=[0], radius=R)], ["bank"])
+
+    def test_lined_up_seen_from_the_spot(self):
+        """The game's ring touches the first ball wherever the cue ball was
+        really put: inside the window seen from the spot, on the near side."""
+        balls = self._one_ball()
+        shot = find_placements(TABLE, balls, radius=R)[0]
+        elsewhere = (300.0, 450.0, R)
+        self.assertTrue(lined_up([shot], elsewhere, shot.ghost, balls[0])[0].lined_up)
+        bx, by = balls[0][:2]
+        far = (2 * bx - shot.ghost[0], 2 * by - shot.ghost[1])
+        self.assertFalse(lined_up([shot], elsewhere, far, balls[0])[0].lined_up)
+        aim = math.radians(shot.window[1] + 3.0)
+        px, py = shot.place
+        off = (px + 300 * math.cos(aim), py + 300 * math.sin(aim))
+        self.assertFalse(lined_up([shot], elsewhere, off, None)[0].lined_up)
+
+    def test_the_advisor_shows_spots_at_once_and_keeps_them_while_the_ball_is_dragged(self):
+        table, cue, balls = _still_layout()
+        advisor = ShotAdvisor()
+        seen = _seen(table, cue, balls)
+        seen.in_hand = cue[:2]
+        shots = advisor.update(seen, None, now=0.0)
+        self.assertTrue(shots)
+        self.assertTrue(all(s.place is not None for s in shots))
+        dragged = _seen(table, (cue[0] + 6 * cue[2], cue[1], cue[2]), balls)
+        dragged.in_hand = dragged.cue[:2]
+        self.assertEqual([s.place for s in advisor.update(dragged, None, now=.1)], [s.place for s in shots])
+        # No glove seen: the spots stay a moment (a detection can miss it),
+        # then the shots from where the ball lies, once the balls stood still.
+        dragged.in_hand = None
+        self.assertEqual([s.place for s in advisor.update(dragged, None, now=.2)], [s.place for s in shots])
+        gone = .1 + ShotAdvisor.HAND_HOLD_SECONDS + .05
+        self.assertEqual(advisor.update(dragged, None, now=gone), [])
+        later = advisor.update(dragged, None, now=gone + ShotAdvisor.STILL_SECONDS)
+        self.assertTrue(later)
+        self.assertTrue(all(s.place is None for s in later))
+
+    def test_no_spots_at_the_break(self):
+        """The glove shows at the break too: the cue ball goes behind the
+        head string and the shot is the break."""
+        table, cue, _ = _still_layout()
+        r = cue[2]
+        apex = (table[0] + table[2] * .7, table[1] + table[3] / 2)
+        rack = [(apex[0] + row * math.sqrt(3) * r, apex[1] + (k - row / 2) * 2 * r, r, "ball")
+                for row in range(5) for k in range(row + 1)]
+        seen = _seen(table, cue, rack)
+        seen.in_hand = cue[:2]
+        self.assertEqual(ShotAdvisor().update(seen, None, now=0.0), [])
+        # A false ball or a few elsewhere change nothing; once broken (ten
+        # balls spread out, five left together) there are spots again.
+        seen = _seen(table, cue, rack + [(table[0] + 3 * r, table[1] + 2 * r, r, "ball")])
+        seen.in_hand = cue[:2]
+        self.assertEqual(ShotAdvisor().update(seen, None, now=0.0), [])
+        broken = [(table[0] + table[2] * (.12 + .075 * i), table[1] + table[3] * (.25 if i % 2 else .75), r, "ball")
+                  for i in range(10)] + rack[10:]
+        seen = _seen(table, cue, broken)
+        seen.in_hand = cue[:2]
+        self.assertTrue(ShotAdvisor().update(seen, None, now=0.0))
+
+    def test_the_spots_go_with_the_glove_once_the_balls_move(self):
+        table, cue, balls = _still_layout()
+        advisor = ShotAdvisor()
+        seen = _seen(table, cue, balls)
+        seen.in_hand = cue[:2]
+        self.assertTrue(advisor.update(seen, None, now=0.0))
+        # The shot is taken: the glove goes and the balls roll.
+        rolled = [(bx + 3 * br, by, br, kind) for bx, by, br, kind in balls]
+        self.assertEqual(advisor.update(_seen(table, cue, rolled), None, now=.1), [])
+
+
 def _still_layout(seed=5):
     """A practice layout as the detector gives it, with no aim line (the game
     asks for the pocket to be called first): (table, cue, balls)."""
@@ -477,6 +594,44 @@ class DrawingTest(unittest.TestCase):
         self.assertGreater(near(drawn(combo, (px + 480 * d[0] - 20, py + 480 * d[1] - 10, R)),
                                 combo.first_path[1], 3), 0)
         self.assertEqual(RECOMMEND_COLOUR, main.GUIDE_COLOURS["purple"])
+
+    def test_a_spot_for_the_cue_ball_is_drawn_there(self):
+        """With ball in hand: a ball-sized ring at the spot, in the guide's
+        colours, no stronger than the guide, and the cue ball's line from the
+        spot rather than from where the cue ball lies."""
+        from detector import Detection
+        from capture import GUIDE_ALPHA
+
+        px, py = _pocket(TABLE, 2)
+        ball = (px - 300 / math.sqrt(2), py + 300 / math.sqrt(2), R)
+        shot = find_placements(TABLE, [ball], radius=R)[0]
+        cue = (300.0, 500.0, R)
+        w, h = 1200, 700
+
+        def layer(recommendations):
+            return main.render_guide_layer(Detection(table=TABLE, cue=cue, recommendations=recommendations),
+                                           w, h, adjusting=False, active=True)
+
+        with_shot, without = layer([shot]), layer([])
+        changed = (with_shot != without).any(axis=2)
+        self.assertTrue(np.all(with_shot[changed, 3] <= np.maximum(GUIDE_ALPHA, without[changed, 3])))
+        drawn = np.where(changed[:, :, None], with_shot, 0)
+        sx, sy = shot.place
+
+        def near(point, reach):
+            x, y = (int(round(v)) for v in point)
+            return int((drawn[max(0, y - reach):y + reach + 1, max(0, x - reach):x + reach + 1, 3] > 0).sum())
+
+        ring = sum(near((sx + R * math.cos(a), sy + R * math.sin(a)), 2) > 0
+                   for a in np.linspace(0, 2 * math.pi, 16, endpoint=False))
+        self.assertGreaterEqual(ring, 12)
+        gx, gy = shot.ghost
+        self.assertGreater(near(((sx + gx) / 2, (sy + gy) / 2), 3), 0)    # the line from the spot
+        mx, my = (cue[0] + gx) / 2, (cue[1] + gy) / 2
+        self.assertEqual(near((mx, my), 3), 0)                           # none from the cue ball
+        colours = drawn[changed].astype(int)
+        spread = colours[:, :3].max(axis=1) - colours[:, :3].min(axis=1)
+        self.assertGreater(float(np.median(spread)), 10)
 
     def test_a_lined_up_shot_is_drawn_green(self):
         scene = fake_game.random_scene(2, "pot")

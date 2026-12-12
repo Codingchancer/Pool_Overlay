@@ -1,0 +1,228 @@
+{
+ "note": "Public screenshots (outputs/datasets, never in git). gloves: frame -> the held cue ball's centre (x, y) in the frame's own pixels, checked by eye; none: frames with no glove.",
+ "gloves": {
+  "8ball-detector/train/THE-WORST-8-BALL-POOL-BREAK-OF-ALL-TIME-i-bet-you-will-laugh-_mp4-0000_jpg.rf.9c1a046438d1212cc08945e62a04849f.jpg": [
+   251.8,
+   242.8
+  ],
+  "8bp-cheto/test/Screen-Recording-2024-07-07-at-2_13_48-AM_mov-0129_jpg.rf.6eb256fca81169585d0090c711f67a92.jpg": [
+   199.9,
+   254.9
+  ],
+  "8bp-cheto/test/Screen-Recording-2024-07-07-at-2_13_48-AM_mov-0146_jpg.rf.b5e8d023af69140d6e8f8091258df894.jpg": [
+   200.4,
+   255.4
+  ],
+  "8bp-cheto/train/13583_jpg.rf.169ebce40c5d32f6c9c7727c5f7ea7f6.jpg": [
+   234.6,
+   201.6
+  ],
+  "8bp-cheto/train/708625_jpg.rf.7bac594ba556e0ed5efb1be8459939a3.jpg": [
+   332.6,
+   202.1
+  ],
+  "8bp-cheto/train/Captura-de-tela-2024-06-05-233957_png_png.rf.3809be44a0e5b99ff1bb322d541182ba.jpg": [
+   410.7,
+   118.2
+  ],
+  "8bp-cheto/train/Captura-de-tela-2024-06-06-003612_png_png.rf.09b9113dca818d4056f9c5b7cbd56b6e.jpg": [
+   236.4,
+   170.4
+  ],
+  "8bp-cheto/train/Captura-de-tela-2024-06-06-003702_png_png.rf.60feded11759bf2d19fbf663ecb688cd.jpg": [
+   219.4,
+   170.4
+  ],
+  "8bp-cheto/train/Screen-Recording-2024-07-07-at-2_13_48-AM_mov-0015_jpg.rf.4ca51fa8210c1abf1fff95a16fc3efc8.jpg": [
+   199.3,
+   254.3
+  ],
+  "8bp-cheto/train/Screen-Recording-2024-07-07-at-2_13_48-AM_mov-0040_jpg.rf.85bd8c570128494980d42e403d3d6ddc.jpg": [
+   208.2,
+   265.2
+  ],
+  "8bp-cheto/train/Screen-Recording-2024-07-07-at-2_13_48-AM_mov-0050_jpg.rf.1f7fd174e68f12380308a8dbf7abec0c.jpg": [
+   199.4,
+   254.9
+  ],
+  "8bp-cheto/train/Screen-Recording-2024-07-07-at-2_13_48-AM_mov-0052_jpg.rf.3a518a27d8b599ece91508c44c111357.jpg": [
+   198.9,
+   254.4
+  ],
+  "8bp-cheto/train/Screen-Recording-2024-07-07-at-2_13_48-AM_mov-0123_jpg.rf.14db3a4e8ff644aed36aa41cc6ba2f50.jpg": [
+   199.4,
+   254.9
+  ],
+  "8bp-cheto/train/Screen-Recording-2024-07-07-at-2_13_48-AM_mov-0130_jpg.rf.1ce04ca188f280f8874d57259d7e173c.jpg": [
+   199.7,
+   253.3
+  ],
+  "8bp-cheto/train/Screen-Recording-2024-07-07-at-2_13_48-AM_mov-0134_jpg.rf.974e1c39be939396a581b525955989a3.jpg": [
+   199.4,
+   254.9
+  ],
+  "8bp-cheto/train/Screen-Recording-2024-07-07-at-2_13_48-AM_mov-0136_jpg.rf.8923e6e6c90a4a09e9d8aeb252c55170.jpg": [
+   198.9,
+   254.4
+  ],
+  "8bp-cheto/train/frame_0049_png_png.rf.6468051205382395bbb93a04dbafd8a5.jpg": [
+   253.9,
+   296.4
+  ],
+  "8bp-cheto/valid/Captura-de-tela-2024-06-06-003916_png_png.rf.2c6c4129407248a7064ca2ce61476aef.jpg": [
+   219.9,
+   170.4
+  ],
+  "8bp-cheto/valid/Screen-Recording-2024-07-07-at-2_13_48-AM_mov-0144_jpg.rf.fefc081deba461faba71a5e21728b2d5.jpg": [
+   200.4,
+   255.4
+  ],
+  "8bp-cheto/valid/frame_0169_png_png.rf.f1b813e4cc6d1a2a8bc4d9c434841cc5.jpg": [
+   492.9,
+   128.9
+  ],
+  "8bp-cheto/valid/frame_0171_png_png.rf.93556b84416369375c2ce3810a2b51f1.jpg": [
+   492.9,
+   128.9
+  ],
+  "miniclip-final/test/Captura-de-tela-2024-06-06-003612_png_jpg.rf.fb25d61286d77625339c7fda43a01410.jpg": [
+   199.4,
+   330.4
+  ],
+  "miniclip-final/test/Screenshot_20241026_124057_8-Ball-Pool_jpg.rf.2d59da9ed94d0762b4af015413d7a795.jpg": [
+   176.6,
+   325.1
+  ],
+  "miniclip-final/train/242_png_jpg.rf.ac44c9cc5017acfad3efb51fc138505f.jpg": [
+   175.7,
+   320.2
+  ],
+  "miniclip-final/train/243_png_jpg.rf.73e144dabdae8ed739f74c12cd5dbe12.jpg": [
+   176.2,
+   320.7
+  ],
+  "miniclip-final/train/244_png_jpg.rf.b9ba94b231e51b01658c9e326e1a9070.jpg": [
+   177.2,
+   320.7
+  ],
+  "miniclip-final/train/245_png_jpg.rf.110b151712963f2eb2c5642c8935f3d2.jpg": [
+   177.2,
+   320.7
+  ],
+  "miniclip-final/train/272_png_jpg.rf.635d11239dcbf01a06b68b5a7ddeb9e6.jpg": [
+   176.2,
+   320.7
+  ],
+  "miniclip-final/train/Captura-de-tela-2024-06-05-233911_png_jpg.rf.f0b8b0a60f5f137969d49dc4a124e50c.jpg": [
+   177.1,
+   322.6
+  ],
+  "miniclip-final/train/Captura-de-tela-2024-06-06-003626_png_jpg.rf.f7ab99d2b4f1b1e2345aa8bf714fdae3.jpg": [
+   199.7,
+   325.7
+  ],
+  "miniclip-final/train/Captura-de-tela-2024-06-06-003916_png_jpg.rf.4369e87dbc45c005ee3644a146bb41d9.jpg": [
+   175.2,
+   330.2
+  ],
+  "miniclip-final/train/Captura-de-tela-2024-06-06-003927_png_jpg.rf.35e666478e0005bc32687ae6a56d1873.jpg": [
+   176.1,
+   322.1
+  ],
+  "miniclip-final/train/Screenshot_20241026_123817_8-Ball-Pool_jpg.rf.07fe6c48b5ff5ebcc18098881a7c86fd.jpg": [
+   175.5,
+   321.0
+  ],
+  "miniclip-final/train/Screenshot_20241026_123853_8-Ball-Pool_jpg.rf.5f887b624cfb8f9c7e2cf7bc7a41ca3f.jpg": [
+   177.1,
+   325.6
+  ],
+  "miniclip-final/train/Screenshot_20241026_124001_8-Ball-Pool_jpg.rf.2fd38addd41d144cf8627387e0224341.jpg": [
+   177.5,
+   337.5
+  ],
+  "miniclip-final/train/imagem_27_png_jpg.rf.3cfb774b7ae63c771f974739745df9fa.jpg": [
+   268.5,
+   339.0
+  ],
+  "miniclip-final/train/imagem_9_png_jpg.rf.abf52e99724eba02a281367235aa5dfc.jpg": [
+   177.6,
+   319.6
+  ],
+  "miniclip-final/train/youtube-155_jpg.rf.7be4e913b9ba0badcb9951d77900d753.jpg": [
+   319.9,
+   321.9
+  ],
+  "miniclip-final/train/youtube-7_jpg.rf.c73fbd7a0880133796192de4105c3c4d.jpg": [
+   176.2,
+   319.7
+  ],
+  "miniclip-final/valid/246_png_jpg.rf.e9264de13c30e8637bfaab24e54588a3.jpg": [
+   177.2,
+   320.7
+  ],
+  "miniclip-final/valid/247_png_jpg.rf.a95d2a505d0fa14609ed2313b3a1747a.jpg": [
+   177.2,
+   320.7
+  ],
+  "miniclip-final/valid/imagem_105_png_jpg.rf.977e1fd6c70f853e66a0557af9805d07.jpg": [
+   45.7,
+   263.7
+  ],
+  "prince-8ballpool/test/frame_0088_jpg.rf.62afe7776ef9d6b4d7958e35a9e3449b.jpg": [
+   592.3,
+   618.3
+  ],
+  "prince-8ballpool/test/frame_0164_jpg.rf.5435cd8583062ee453e30c429f4a7406.jpg": [
+   959.1,
+   618.1
+  ],
+  "prince-8ballpool/test/frame_0165_jpg.rf.3d9b8ae78c729564d32fbb801b20ddf8.jpg": [
+   959.1,
+   618.1
+  ],
+  "prince-8ballpool/test/frame_0206_jpg.rf.dea82d19f22bccd9a36add0dd224680e.jpg": [
+   1391.3,
+   644.3
+  ],
+  "prince-8ballpool/train/frame_0000_jpg.rf.8ebbdc1f2f1f1d9b748b859453db7970.jpg": [
+   596.3,
+   619.3
+  ],
+  "prince-8ballpool/train/frame_0001_jpg.rf.213b19be5da43caf313d21534a07c9cb.jpg": [
+   592.3,
+   618.3
+  ],
+  "prince-8ballpool/train/frame_0008_jpg.rf.b485cc86eb8541f7bf0af9bb5904c2e7.jpg": [
+   595.3,
+   619.3
+  ],
+  "prince-8ballpool/train/frame_0010_jpg.rf.1589d1abde087eb3367496e941c0c164.jpg": [
+   593.3,
+   619.3
+  ],
+  "prince-8ballpool/train/frame_0158_jpg.rf.a490df0d68bf45feeab6bca204680ea1.jpg": [
+   596.3,
+   618.3
+  ],
+  "prince-8ballpool/train/frame_0192_jpg.rf.365edc3a1db5c89bd1050353074596e3.jpg": [
+   593.3,
+   618.3
+  ]
+ },
+ "none": [
+  "8ball-detector/valid/8-ball-pool-miniclip-game-playing-tactics-_mp4-0071_jpg.rf.6ce6b20e1db71fd6205488435353a1a6.jpg",
+  "8bp-cheto/train/110060_jpg.rf.13ba60190522abd8cd90ca5f4bfc05ba.jpg",
+  "8bp-cheto/train/136402_jpg.rf.08ed68ed318f3fbe2470e48acc60c8f6.jpg",
+  "8bp-cheto/train/168343_jpg.rf.2d66a3279783612ab53a32559c3abc9f.jpg",
+  "8bp-cheto/train/184657_jpg.rf.6cc5658236c44469a4fe1244817b1c66.jpg",
+  "8bp-cheto/train/34826_jpg.rf.004ac52dfa303cf6cb09a135162e594d.jpg",
+  "8bp-cheto/train/356864_jpg.rf.284d629546b5f29dbf4f7d67f29c4791.jpg",
+  "8bp-cheto/train/93868_jpg.rf.4ca7bf6a7a365d1a34fa1a3de113955e.jpg",
+  "8bp-cheto/valid/135275_jpg.rf.09957cde071290d2d8719bf6448a2fb2.jpg",
+  "8bp-cheto/valid/191955_jpg.rf.0dd2dc21ebbc122534bc561a0f93a43f.jpg",
+  "8bp-cheto/valid/81606_jpg.rf.19aa3f79a75866497f4363ccd10226ac.jpg",
+  "prince-8ballpool/train/frame_0209_jpg.rf.9d62ab432de1baf32760ff61a2d2487b.jpg",
+  "prince-8ballpool/train/frame_0236_jpg.rf.599eb1a32e6874bab8d455754f8ef2b3.jpg"
+ ]
+}

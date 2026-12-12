@@ -206,8 +206,10 @@ def paint_recommendations(p: QPainter, d: Detection, ui_scale: float = 1.0, thic
     where it knocks the other in (a ring there too), and the chance it goes
     in with the kind of shot. A kick's path from the cue ball is as strong as
     the ball's, with a ring where it meets the cushion: there the game draws
-    its own ring when aimed at the cushion. The one the game's aim lies on is
-    green, and the others fade.
+    its own ring when aimed at the cushion. With ball in hand each shot has
+    its own spot for the cue ball (``place``): a ball-sized ring with a cross,
+    the cue ball's line from there, and the label beside it. The one the
+    game's aim lies on is green, and the others fade.
 
     Drawn with ``CompositionMode_Source``: where lines cross (a shot's own,
     another shot's, the guide's) the pixel is the last line's, never the
@@ -238,9 +240,12 @@ def paint_recommendations(p: QPainter, d: Detection, ui_scale: float = 1.0, thic
         gx, gy = shot.ghost
         fx, fy, fr = getattr(shot, "first", None) or shot.ball
         kind = getattr(shot, "kind", "straight")
+        place = getattr(shot, "place", None)
         # The cue ball's path from where it lies now (the shots stay while it
-        # only jitters), by its cushion in a kick.
-        cue_path = [(cx, cy)] + list(getattr(shot, "cue_path", ())[1:-1]) + [(gx, gy)]
+        # only jitters), by its cushion in a kick; with ball in hand from the
+        # spot to put it on.
+        start = place if place is not None else (cx, cy)
+        cue_path = [start] + list(getattr(shot, "cue_path", ())[1:-1]) + [(gx, gy)]
         ball_path = getattr(shot, "ball_path", ()) or (shot.ball[:2], shot.pocket)
         first_path = getattr(shot, "first_path", ())
         kick = kind == "kick" and len(cue_path) > 2
@@ -257,15 +262,29 @@ def paint_recommendations(p: QPainter, d: Detection, ui_scale: float = 1.0, thic
         p.drawEllipse(QPointF(gx, gy), fr, fr)
         if kick:
             p.drawEllipse(QPointF(*cue_path[1]), fr, fr)
+        if place is not None:
+            # Where to put the cue ball: its outline and a cross at its centre.
+            px, py = place
+            p.setPen(QPen(colour, 2 * ui_scale * thick))
+            p.drawEllipse(QPointF(px, py), fr, fr)
+            arm = fr * .45
+            p.drawLine(QPointF(px - arm, py), QPointF(px + arm, py))
+            p.drawLine(QPointF(px, py - arm), QPointF(px, py + arm))
         p.setPen(QPen(colour, 1))
         percent = round(100 * shot.chance)
         label = f"{rank + 1}  {percent}%" if percent >= 1 else f"{rank + 1}  <1%"
         label += {"bank": "  bank", "kick": "  kick", "combo": "  combo"}.get(kind, "")
         label += "  scratch?" if shot.scratch else ""
-        # Beside the ghost, away from the ball it touches.
-        ox, oy = gx - fx, gy - fy
+        if place is not None:
+            # Beside the spot, away from the ghost it is aimed at.
+            ox, oy = place[0] - gx, place[1] - gy
+            ax, ay = place
+        else:
+            # Beside the ghost, away from the ball it touches.
+            ox, oy = gx - fx, gy - fy
+            ax, ay = gx, gy
         n = max(1e-6, (ox * ox + oy * oy) ** .5)
-        p.drawText(QPointF(gx + ox / n * fr * 1.6 - 8 * ui_scale, gy + oy / n * fr * 1.6 + 5 * ui_scale), label)
+        p.drawText(QPointF(ax + ox / n * fr * 1.6 - 8 * ui_scale, ay + oy / n * fr * 1.6 + 5 * ui_scale), label)
     p.restore()
 
 
