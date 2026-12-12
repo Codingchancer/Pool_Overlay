@@ -22,6 +22,7 @@ Border rules:
 |---|---|---|---|
 | Shot recommender, step 4: ball in hand: after the other player's foul, show where to put the cue ball for the surest pot (practice and friend games only, as the other recommendations) | detector (`shot_finder.py`, `shot_finder_check.py`; + drawing in `capture.py`, `overlay.py` with the user's OK) | Jartartarta | `jartartarta/ball-in-hand` |
 | Ball under the stick: a ball boxed in by a rack (seed 40025, 11 cloths) or a stripe whose middle the stick covers (seed 40015, 15 cloths) is dropped as a stick ring | detector (`detector.py`, tests) | Jartartarta | `jartartarta/ball-under-stick` |
+| Snapshot fixes: the cue ball in a corner pocket's jaw is missed and the game's ghost ring taken for it (snapshot 133224); a bank or kick recommended: the struck ball's line past its cushion drawn stronger, to line it up against the recommendation | detector (`detector.py`, tests) + drawing in `capture.py` (with the user's OK) | Jartartarta | `jartartarta/snapshot-fixes` |
 
 ## Next — Jartartarta (detector / precision)
 - [ ] **Black 8 leftovers:** an 8 frozen beside other balls or the cushion whose highlight's bright piece joins theirs (14 of 250 synthetic black frames); with the old flat look (badge up) the badge can be read as the highlight (8 placed ~0.6 radii off); a ghost ring drawn red (a foul shot) can pass for a highlight on a black table when no ghost is found. Check on a live black table.
