@@ -59,6 +59,13 @@ MIN_CHANCE = .05
 SHOW = 3
 # How far the window search turns the aim either way (degrees).
 WINDOW_REACH_DEG = 12.0
+# Where across the pocket's opening the ball is first sent, as shares of the
+# hole's radius either side of its centre, the centre first: a ball coming in
+# at an angle drops only for directions past the near jaw, off the line to the
+# pocket's centre (the user's black table, 2026-12-12: the 3 going in at 16
+# deg to the top cushion dropped only 2-3 deg off that line, and the one shot
+# that was there was never offered). The window is then measured from there.
+ACROSS = (0.0, .125, -.125, .25, -.25, .375, -.375, .5, -.5, .625, -.625, .75, -.75, .875, -.875)
 
 
 @dataclass(frozen=True)
@@ -239,6 +246,26 @@ class _Shot:
         return lo
 
 
+def _first_aim(shot: _Shot, pocket, hole: float, others) -> float | None:
+    """A cue ball direction that pots ``shot``'s ball in the pocket at
+    ``pocket`` (x, y): the ball sent at the points across the pocket's opening
+    (``ACROSS``), nearest its centre first; None when none does."""
+    bx, by, _ = shot.balls[shot.target]
+    cx, cy = shot.cue
+    vx, vy = _unit(pocket[0] - bx, pocket[1] - by)
+    for share in ACROSS:
+        ux, uy = _unit(pocket[0] - share * hole * vy - bx, pocket[1] + share * hole * vx - by)
+        if not ball_drops((bx, by), (ux, uy), shot.pocket_index, shot.table, shot.radius, others):
+            continue
+        gx, gy = bx - 2 * shot.radius * ux, by - 2 * shot.radius * uy
+        if math.hypot(gx - cx, gy - cy) < shot.radius:
+            continue
+        aim = math.degrees(math.atan2(gy - cy, gx - cx))
+        if shot.pots(aim):
+            return aim
+    return None
+
+
 def find_shots(table, cue, balls, targets=None, radius: float | None = None,
                show: int = SHOW) -> list[Recommendation]:
     """The best straight pots for the cue ball at ``cue`` (x, y[, r]).
@@ -255,15 +282,10 @@ def find_shots(table, cue, balls, targets=None, radius: float | None = None,
     holes = pocket_holes(table)
     found = []
     for target in range(len(plain)) if targets is None else targets:
-        bx, by, _ = plain[target]
-        for pocket_index, (px, py, _) in enumerate(holes):
-            vx, vy = _unit(px - bx, py - by)
-            gx, gy = bx - 2 * radius * vx, by - 2 * radius * vy
-            if math.hypot(gx - cue_xy[0], gy - cue_xy[1]) < radius:
-                continue
+        for pocket_index, (px, py, hole) in enumerate(holes):
             shot = _Shot(table, cue_xy, plain, target, pocket_index, radius)
-            aim = math.degrees(math.atan2(gy - cue_xy[1], gx - cue_xy[0]))
-            if not shot.pots(aim):
+            aim = _first_aim(shot, (px, py), hole, shot.others)
+            if aim is None:
                 continue
             lo, hi = aim - shot.edge(aim, -1), aim + shot.edge(aim, 1)
             middle = (lo + hi) / 2
@@ -365,18 +387,54 @@ def recommend_allowed(hud, practice: bool, game: bool) -> bool:
     return game
 
 
+def _unmatched(balls, others, reach: float) -> int:
+    """How many of ``balls`` and ``others`` ((x, y) each) are left without a
+    partner within ``reach`` when the closest pairs are matched first."""
+    pairs = sorted((math.hypot(a[0] - b[0], a[1] - b[1]), i, j)
+                   for i, a in enumerate(balls) for j, b in enumerate(others))
+    used_a, used_b = set(), set()
+    for distance, i, j in pairs:
+        if distance > reach:
+            break
+        if i not in used_a and j not in used_b:
+            used_a.add(i)
+            used_b.add(j)
+    return len(balls) + len(others) - 2 * len(used_a)
+
+
 class ShotAdvisor:
-    """Recommendations for the overlay, worked out again only when the balls,
-    the cue ball (``MOVE_PX``) or the balls that may be potted changed; the
-    lining up is checked every frame.
+    """Recommendations for the overlay, worked out again only when the
+    layout or the balls that may be potted changed; the lining up is checked
+    every frame.
 
     While the game draws its aim line the balls are still and it is a shot.
     Without it (games where the pocket is called first: no aim line until it
     is; or the balls still rolling) the balls must have stayed put for
     ``STILL_SECONDS`` first: the turn read from the top bar can lag the
-    balls stopping by up to a second (two readings half a second apart)."""
+    balls stopping by up to a second (two readings half a second apart).
 
-    MOVE_PX = 2.0
+    Put means: the table within ``TABLE_RADII`` ball radii of where it was
+    when the wait began, the cue ball and every other ball within
+    ``MOVE_RADII``. A single ball found or lost on its own (a false ball in
+    one detection) is no change; a ball that moved is (lost there and found
+    here). Without an aim line the app runs a full detection about every half
+    second, and on the stream those differ (the user's black and gold tables,
+    20 copies each with stream noise, any two detections: table up to 1 px,
+    balls ~0.3 radii, the worst one 0.53; a false ball in 4 of 20): a
+    whole-pixel test (2 px, the table exact) started the wait again every
+    time and nothing was ever recommended (2026-12-12, a game on the black
+    table). ``MOVE_RADII`` leaves room for a noisier stream than that.
+
+    Which ball is the cue ball is not part of that: with no aim line the
+    detector can take a stripe turned end-on for it in one detection (1 of
+    20 copies of that frame), which swapped two balls and started the wait
+    again. The cue ball is the one most detections of the still layout took
+    (``_vote``); a detection that took another changes nothing and keeps the
+    shots shown. With an aim line the detection's own cue ball is used (its
+    aim ray ends in the game's ghost ring)."""
+
+    MOVE_RADII = .8
+    TABLE_RADII = .5
     STILL_SECONDS = 1.5
 
     def __init__(self):
@@ -385,14 +443,31 @@ class ShotAdvisor:
     def reset(self):
         self._key = None
         self._since = 0.0
+        self._votes: list[list] = []
         self._targets = None
+        self._shot_cue = None
         self._shots: list[Recommendation] = []
 
     def _same(self, key) -> bool:
-        if self._key is None or key[0] != self._key[0] or len(key[1]) != len(self._key[1]):
+        if self._key is None:
             return False
-        return all(math.hypot(a[0] - b[0], a[1] - b[1]) <= self.MOVE_PX
-                   for a, b in zip(key[1], self._key[1]))
+        table, points, radius = key
+        old_table, old_points, _ = self._key
+        if max(abs(a - b) for a, b in zip(table, old_table)) > self.TABLE_RADII * radius:
+            return False
+        return _unmatched(points, old_points, self.MOVE_RADII * radius) <= 1
+
+    def _vote(self, cue, reach: float) -> tuple[float, float]:
+        """Count this detection's cue ball; the place most detections of this
+        layout took (the first of equals)."""
+        for vote in self._votes:
+            if math.hypot(cue[0] - vote[0], cue[1] - vote[1]) <= reach:
+                vote[2] += 1
+                break
+        else:
+            self._votes.append([float(cue[0]), float(cue[1]), 1])
+        best = max(self._votes, key=lambda v: v[2])
+        return best[0], best[1]
 
     def update(self, detection, hud=None, now: float | None = None) -> list[Recommendation]:
         """The shots to draw for this detection (empty without a cue ball,
@@ -404,16 +479,34 @@ class ShotAdvisor:
         cue = detection.cue
         balls = [b for b in detection.balls
                  if b[3] != "cue" and math.hypot(b[0] - cue[0], b[1] - cue[1]) > cue[2] * .5]
-        key = (tuple(detection.table), [tuple(cue[:2])] + sorted((b[0], b[1]) for b in balls))
+        radius = float(np.median([cue[2]] + [b[2] for b in balls]))
+        reach = self.MOVE_RADII * radius
+        key = (tuple(detection.table), [tuple(cue[:2])] + [(b[0], b[1]) for b in balls], radius)
         if not self._same(key):
-            self._key, self._since, self._targets = key, now, None
+            self._key, self._since, self._votes, self._targets = key, now, [], None
+        aimed = bool(getattr(detection, "aim_segments", None))
+        voted = self._vote(cue, reach)
+        ghost, target = getattr(detection, "ghost", None), getattr(detection, "target", None)
         # Still rolling: no shots, and no work telling the balls apart.
-        if not getattr(detection, "aim_segments", None) and now - self._since < self.STILL_SECONDS:
+        if not aimed and now - self._since < self.STILL_SECONDS:
             return []
         targets = game_targets(balls, getattr(detection, "eight", None), hud, getattr(detection, "ball_looks", None))
         if targets is None:
             return []
-        if targets != self._targets:
-            self._targets = targets
+        # Shots shown keep being shown while the layout stays (they would
+        # shift with each detection's noise); they are worked out again when
+        # the balls that may be potted or the cue ball changed, from a
+        # detection that took the voted cue ball and found the layout's balls,
+        # no more and no fewer.
+        wanted = [(balls[i][0], balls[i][1]) for i in targets]
+        same_cue = aimed or math.hypot(cue[0] - voted[0], cue[1] - voted[1]) <= reach
+        whole = same_cue and _unmatched(key[1], self._key[1], reach) == 0
+        changed = (self._targets is None or len(wanted) != len(self._targets)
+                   or _unmatched(wanted, self._targets, reach) > 0
+                   or math.hypot(cue[0] - self._shot_cue[0], cue[1] - self._shot_cue[1]) > reach)
+        if self._targets is None and same_cue or changed and whole:
+            self._targets, self._shot_cue = wanted, (float(cue[0]), float(cue[1]))
             self._shots = find_shots(detection.table, cue, balls, targets)
-        return lined_up(self._shots, cue, getattr(detection, "ghost", None), getattr(detection, "target", None))
+        if self._targets is None:
+            return []
+        return lined_up(self._shots, cue if same_cue else self._shot_cue, ghost, target)

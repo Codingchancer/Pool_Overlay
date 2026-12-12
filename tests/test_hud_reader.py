@@ -279,8 +279,9 @@ class GameTargetsTest(unittest.TestCase):
         self.assertEqual(advisor.update(still, None, now=10.0), [])
         self.assertEqual(advisor.update(still, None, now=10.0 + wait - .1), [])
         self.assertTrue(advisor.update(still, None, now=10.0 + wait))
-        # A ball moved: the wait starts again.
-        moved = self._detection(aim=False, moved=6.0)
+        # A ball moved (40 px, 2.5 radii; detections of a still layout on the
+        # stream differ by up to ~0.5 radii): the wait starts again.
+        moved = self._detection(aim=False, moved=40.0)
         self.assertEqual(advisor.update(moved, None, now=12.0), [])
         self.assertTrue(advisor.update(moved, None, now=12.0 + wait))
         # With the aim line the balls are still: at once.
