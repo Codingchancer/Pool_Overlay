@@ -21,6 +21,8 @@ Border rules:
 | Task | Area | Who | Branch |
 |---|---|---|---|
 | Shot recommender, step 4: ball in hand: after the other player's foul, show where to put the cue ball for the surest pot (practice and friend games only, as the other recommendations) | detector (`shot_finder.py`, `shot_finder_check.py`; + drawing in `capture.py`, `overlay.py` with the user's OK) | Jartartarta | `jartartarta/ball-in-hand` |
+| Ball under the stick: a ball boxed in by a rack (seed 40025, 11 cloths) or a stripe whose middle the stick covers (seed 40015, 15 cloths) is dropped as a stick ring | detector (`detector.py`, tests) | Jartartarta | `jartartarta/ball-under-stick` |
+| Snapshot fixes: the cue ball in a corner pocket's jaw is missed and the game's ghost ring taken for it (snapshot 133224); a bank or kick recommended: the struck ball's line past its cushion drawn stronger, to line it up against the recommendation | detector (`detector.py`, tests) + drawing in `capture.py` (with the user's OK) | Jartartarta | `jartartarta/snapshot-fixes` |
 
 ## Next — Jartartarta (detector / precision)
 - [ ] **Black 8 leftovers:** an 8 frozen beside other balls or the cushion whose highlight's bright piece joins theirs (14 of 250 synthetic black frames); with the old flat look (badge up) the badge can be read as the highlight (8 placed ~0.6 radii off); a ghost ring drawn red (a foul shot) can pass for a highlight on a black table when no ghost is found. Check on a live black table.
@@ -35,7 +37,6 @@ Border rules:
 - [ ] **Near shots without a stick in view** (cue ball against a cushion, about a quarter of near shots): the aim still comes from the cue ball's centre, good to ~1 px, so it can be degrees off (17 synthetic near frames fail on the aim alone). A sub-pixel cue ball centre (a new `Detection` field the tracker passes back) or a rim fit beside the ring would help.
 - [ ] **Stripes on pale cloths, leftovers** (white, light grey, beige, sky): about 1 in 100 striped balls is never proposed by circle finding (in the 19-cloth sweep: white 10, sky 12, beige 7, light grey 3), e.g. white seed 40018, where stripes 9 and 15 are missed, two false balls appear and in its scatter/pot shots the cue ball is wrong too; a stripe frozen against a cushion or packed beside others keeps its circle (up to ~0.5 radius off); the band fit (#38) is checked on synthetic bands only (straight, and since #39 turned belts), so try it on a real pale-table screenshot (Miniclip draws its stripes in 3D).
 - [ ] **Light grey near shots:** beside the ring and the struck ball only a short lit arc of the cue ball shows and the knee lies ~2 px inside the rim, so the fit gives up (7 of 100 synthetic near shots 4-7 px off).
-- [ ] **Ball under the stick:** boxed in by a rack (seed 40025, 11 cloths) or a stripe whose middle the stick covers (seed 40015, 15 cloths) is dropped as a stick ring.
 - [ ] White cloth leftovers: a ball lying on the table's watermark lettering keeps its circle-finding centre (the letters' edges read as a second rim); check on a live white table.
 
 ## Next — Codingchancer (overlay + simulator)
