@@ -81,6 +81,12 @@ class BoxedRim(unittest.TestCase):
         others = self.others + [(60 + 20 * np.cos(np.radians(300)), 60 + 20 * np.sin(np.radians(300)), 10.0)]
         self.assertEqual(detector.boxed_rim_open(self.image, *self.centre, 10, others), 0.0)
 
+    def test_overlapping_a_found_ball(self):
+        # Balls never overlap: a circle 1.3 radii from a found ball (one on
+        # the stick's ornaments between two balls) is no ball boxed in.
+        others = self.others[:4] + [(60 + 13 * np.cos(np.radians(240)), 60 + 13 * np.sin(np.radians(240)), 10.0)]
+        self.assertEqual(detector.boxed_rim_open(self.image, *self.centre, 10, others), 0.0)
+
     def test_hole_in_a_rack_is_no_ball(self):
         # Nothing inside the circle: no edge anywhere on its free rim.
         image = self.image.copy()
