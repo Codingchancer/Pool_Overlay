@@ -84,6 +84,37 @@ class CushionOutlineTests(unittest.TestCase):
             # outlines (overlapping main strokes); the outlines add nothing.
             self.assertLessEqual(int(error.max()), 8)
 
+    def test_bank_recommended_draws_the_rebound_strong(self):
+        """With a bank recommended, the struck ball's path off its cushion is
+        drawn as strong as before it (the player lines it up against the
+        recommended line), also with bounces switched off; the layer stays
+        within the opacity remove_overlay can undo."""
+        from dataclasses import replace
+
+        from shot_finder import Recommendation
+
+        segments = self.detection.object_segments
+        self.assertGreater(len(segments), 1)
+        (sx, sy), (ex, ey) = segments[1]
+        mx, my = int(round((sx + ex) / 2)), int(round((sy + ey) / 2))
+        tx, ty, tr = self.detection.target
+        bank = Recommendation(ball=(tx, ty, tr), pocket=(ex, ey), pocket_index=0, ghost=(tx, ty), aim_deg=0,
+                              window=(0, 0), cut_deg=0, chance=.01, kind="bank", cushion=0,
+                              ball_path=((tx, ty), (tx, ty)))
+        banked = replace(self.detection, recommendations=[bank])
+        bare = replace(self.detection, aim_segments=None, cue_segments=None, knock_paths=None,
+                       deflect_paths=None, chain_paths=None, target=None, balls=[])
+        (fx, fy), (gx, gy) = segments[0]
+        fx, fy = int(round(fx * .3 + gx * .7)), int(round(fy * .3 + gy * .7))
+        first = int(self.layer(replace(bare, object_segments=segments[:1]))[fy - 3:fy + 4, fx - 3:fx + 4, 3].max())
+        for style in (DEFAULT_STYLE, GuideStyle(show_bounce=False)):
+            plain = self.layer(self.detection, style)[my - 3:my + 4, mx - 3:mx + 4, 3].max()
+            strong = self.layer(banked, style)[my - 3:my + 4, mx - 3:mx + 4, 3].max()
+            self.assertGreater(int(strong), int(plain))
+            self.assertGreaterEqual(int(strong), first - 2)
+            layer = self.layer(banked, style)
+            self.assertLessEqual(int(layer[:, :, 3].max()), 239)
+
     def test_detect_draw_capture_loop_is_stable(self):
         layer = self.layer(self.detection)
         cleaned = main.remove_overlay(main.composite_overlay(self.frame, layer), layer)

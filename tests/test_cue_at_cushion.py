@@ -116,5 +116,54 @@ class RealFrame(unittest.TestCase):
         self.assertLess(abs(np.degrees(np.arctan2(d.aim_dir[1], d.aim_dir[0])) - 7.2), 1.5)
 
 
+MOUTH = ROOT / "outputs" / "bad" / "corner-mouth" / "area.png"
+
+
+@unittest.skipUnless(MOUTH.is_file(), "real frame not here (outputs/ is not in git)")
+class RealCornerMouth(unittest.TestCase):
+    def test_cue_ball_in_the_corner_mouth(self):
+        """The user's snapshot 133224: the cue ball lies in the bottom-right
+        corner pocket's mouth, 0.4 radii past the right cushion's line, aimed
+        at the 13 up the table. Before: it was dropped as a circle cut by the
+        rail line and the game's ghost ring was taken for the cue ball."""
+        d = detector.detect(cv2.imread(str(MOUTH)))
+        self.assertLess(np.hypot(d.cue[0] - 1595.5, d.cue[1] - 815.5), 2.5)
+        self.assertIsNotNone(d.ghost)
+        self.assertLess(np.hypot(d.ghost[0] - 1282, d.ghost[1] - 289), 2.5)
+        self.assertIsNotNone(d.target)
+        self.assertLess(np.hypot(d.target[0] - 1300, d.target[1] - 251), 3)
+
+
+def mouth_scene(seed: int, cloth: str, corner: int):
+    """Cue ball in a corner pocket's mouth as in the real frame: 0.5 radii
+    past the side cushion's line, 1.65 radii from the end cushion, aimed at
+    the table's middle (corners as in ``pocket_ghost_scene``)."""
+    base = fg.random_scene(70000 + seed, "scatter", cloth)
+    x, y, w, h = base.table
+    r = base.radius
+    right, top = corner in (0, 2), corner in (0, 1)
+    cx = x + w - .5 * r if right else x + .5 * r
+    cy = y + 1.65 * r if top else y + h - 1.65 * r
+    balls = {n: p for n, p in base.balls.items() if np.hypot(p[0] - cx, p[1] - cy) > 4 * r}
+    aim = np.degrees(np.arctan2(y + h / 2 - cy, x + w / 2 - cx))
+    return replace(base, cue=(float(cx), float(cy)), aim_degrees=float(aim), balls=balls)
+
+
+# Cloths where the mouth cue ball was missed before (synthetic sweep).
+MOUTH_CLOTHS = ("blue", "maroon")
+
+
+class CornerMouth(unittest.TestCase):
+    def test_cue_ball_past_the_rail_line_in_a_mouth(self):
+        found = 0
+        for cloth in MOUTH_CLOTHS:
+            for corner in range(4):
+                s = mouth_scene(0, cloth, corner)
+                d = detector.detect(fg.render(s)[0])
+                found += d.cue is not None and np.hypot(d.cue[0] - s.cue[0], d.cue[1] - s.cue[1]) < s.radius * .3
+        # Before: none of these 8.
+        self.assertGreaterEqual(found, 7)
+
+
 if __name__ == "__main__":
     unittest.main()
