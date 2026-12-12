@@ -136,17 +136,21 @@ def paint_guide(p: QPainter, d: Detection, width: int, height: int, adjusting: b
         p.setPen(pen(color, 2 * thick if kind == "cue" else 2))
         # Ring just outside the ball so the ball itself stays clear.
         p.drawEllipse(QPointF(bx, by), br + 3, br + 3)
-    for segments, color, line, width_px in (
-        (d.aim_segments, style.colour("aim", a), Qt.PenStyle.SolidLine, 3),
-        (d.object_segments, style.colour("object", a), Qt.PenStyle.SolidLine, 3),
-        (d.cue_segments, style.colour("cue", a), Qt.PenStyle.DashLine, 2.5),
+    # With a bank recommended the struck ball's path off its cushion, with a
+    # kick the cue ball's, is drawn as strong as before the cushion: it is
+    # what the player lines up against the recommended line.
+    kinds = {getattr(shot, "kind", "straight") for shot in getattr(d, "recommendations", None) or []}
+    for segments, color, line, width_px, strong in (
+        (d.aim_segments, style.colour("aim", a), Qt.PenStyle.SolidLine, 3, "kick" in kinds),
+        (d.object_segments, style.colour("object", a), Qt.PenStyle.SolidLine, 3, "bank" in kinds),
+        (d.cue_segments, style.colour("cue", a), Qt.PenStyle.DashLine, 2.5, False),
     ):
         # Later segments are the path after a cushion bounce.
-        for index, (start, end) in enumerate((segments or [])[:None if style.show_bounce else 1]):
+        for index, (start, end) in enumerate((segments or [])[:None if style.show_bounce or strong else 1]):
             segment_color = QColor(color)
-            if index:
+            if index and not strong:
                 segment_color.setAlpha(round(a * .75))
-            p.setPen(pen(segment_color, width_px * thick, Qt.PenStyle.DashLine if index else line))
+            p.setPen(pen(segment_color, width_px * thick, Qt.PenStyle.DashLine if index and not strong else line))
             p.drawLine(QPoint(*start), QPoint(*end))
     for bx, by, br in d.blockers or []:
         p.setPen(pen(QColor(255, 140, 40, a), 2, Qt.PenStyle.DotLine))
