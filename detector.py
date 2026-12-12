@@ -90,6 +90,11 @@ class Detection:
     # How ``table`` was found: "pockets", "cloth" (the cloth-colour fallback)
     # or "held" (given to ``detect``, kept from an earlier frame).
     table_source: str | None = None
+    # Ball in hand: the game draws a white glove holding the cue ball (after
+    # a foul the cue ball may be put anywhere; at the break behind the head
+    # string). The held cue ball's centre (x, y) when the glove is seen
+    # (``find_glove``; ``cue`` is then that ball), else None.
+    in_hand: tuple[float, float] | None = None
     note: str = "Guide is off"
 
 
@@ -5403,6 +5408,225 @@ def find_eight(frame: np.ndarray, balls) -> tuple[int, int, int] | None:
     return best[1] if best else None
 
 
+# Ball in hand (after the other player's foul, and at the break) the game
+# draws a white cartoon glove holding the cue ball, always the same way up:
+# the ball's left part shows, the hand covers its right half and its cuff
+# runs down to the right. Its outline in ball radii round the held ball's
+# centre (x right, y down): where 40 gloves on public screenshots were white
+# half the time or more, round their labelled cue balls (no picture of it is
+# kept), and its cuff beyond the ball.
+GLOVE_OUTLINE = ((-0.6, -0.65), (-0.85, -0.1), (-0.75, 0.35), (-0.35, 0.65), (-0.05, 0.65), (0.75, 0.9),
+                 (1.45, 1.25), (1.75, 1.3), (1.95, 1.1), (2.0, 0.85), (1.5, 0.25), (1.5, 0.0), (1.4, -0.1),
+                 (1.2, -0.15), (1.0, -0.35), (0.8, -0.35), (0.0, -0.85))
+GLOVE_CUFF = ((0.85, 0.75), (1.45, 1.15), (1.75, 1.2), (1.9, 1.05), (1.9, 0.85), (1.45, 0.35), (1.15, 0.3))
+# It is looked for on the table resampled to this ball radius (px), on what
+# is white there: the darkest channel GLOVE_WHITE_RISE above the cloth's
+# (its median over the table) and GLOVE_WHITE_MIN at least.
+GLOVE_SCALE = 10
+# The ball's radius it is looked for at: this share of the table's height,
+# as the measures below were taken (the circles found run 10-20% larger on
+# a glove; then the ball's ring reached past its edge and 14 of 51 gloves
+# were missed).
+GLOVE_TABLE_RADIUS = .0305
+GLOVE_WHITE_RISE = 60
+GLOVE_WHITE_MIN = 140
+# The outline's GLOVE_PEAKS best matches on the white are tested in turn.
+# Measured on the public screenshots with a table found (1622 frames, ~7000
+# matches; 51 gloves, all passing; nothing else passing): the match (gloves
+# .605 or more, the game's white caption text .52 at most), white shares in
+# radii round the ball's centre: the ball within .75 (gloves .667 or more),
+# the second least white of 8 sectors of its ring at .5-.95 (.448: round,
+# not a white streak through it), the cuff beyond 1.05 (.779), the fingers
+# right of the ball (1.05-1.45 radii, -15 to 30 degrees; .421), where the
+# glove never is (left of -1.25, above -1.2, below on the left; .114 at
+# most) and the ring at 2.4-3.1 (.15 at most); and the white inside the
+# ball colourless: mean largest less smallest channel 19 at most (a light
+# blue table's whitish logo 80 and more, sticks 36 and more). And the hand
+# between the ball and its cuff, at .95-1.2 radii and 10-50 degrees, white
+# (gloves .65 or more, nearly all 1): on synthetic tables a striped ball
+# turned end-on (all white with a coloured rim) with a white-capped one
+# touching it below on the right passed every other test, and two balls
+# leave their dark outlines there (.35). Two synthetic racks of 1520 frames
+# still passed with a mostly white striped ball: it shows its band inside
+# .7 radii, where a glove's ball has no strong colour (Lab chroma
+# GLOVE_BAND_CHROMA or more, half a radius wide or more: the stick's tip
+# over the ball is narrower; none on the gloves, .04 on the rack; farther
+# out the cloth shows on a glove whose ball is found off its centre), or
+# it is weak on the match, the fingers and the wrist together (their sum:
+# 2.09 or more on gloves, but for two fading in or out; the other rack
+# 1.92). And the glove is drawn in one piece: the white of its cuff and
+# wrist joins the ball's (a share of GLOVE_JOINED or more; game lines over
+# it count as white; every glove 1, but for one fading out, .09), where
+# balls touching are parted by their dark outlines (0): three striped balls'
+# white halves (one ball's, two touching it on its right) passed every
+# other test on a synthetic table.
+GLOVE_PEAKS = 4
+GLOVE_MATCH = .58
+GLOVE_BALL = .6
+GLOVE_ROUND = .35
+GLOVE_CUFF_SHARE = .7
+GLOVE_FINGERS = .35
+GLOVE_WRIST = .5
+GLOVE_NEVER = .2
+GLOVE_FAR = .3
+GLOVE_COLOUR = 25.0
+GLOVE_BAND_CHROMA = 30.0
+GLOVE_BAND_SHARE = .02
+GLOVE_HAND = 2.0
+GLOVE_JOINED = .5
+# A game line's stroke: at least this many radii long.
+GLOVE_STROKE_LONG = .8
+# Circles found on the glove (the held ball, its hand and cuff) are no
+# balls: centres up to this many radii outside its outline. The held ball
+# takes their place.
+GLOVE_FOOTPRINT_PAD = .35
+
+
+@lru_cache(maxsize=1)
+def _glove_masks():
+    """The outline as a matching template (with GLOVE_SCALE px radii and its
+    centre's place in it) and the test regions over a window of 3.2 radii
+    each way round the ball's centre."""
+    r, margin = GLOVE_SCALE, .6
+    xs, ys = [p[0] for p in GLOVE_OUTLINE], [p[1] for p in GLOVE_OUTLINE]
+    x0, y0 = min(xs) - margin, min(ys) - margin
+    w, h = int(np.ceil((max(xs) + margin - x0) * r)), int(np.ceil((max(ys) + margin - y0) * r))
+    template = np.zeros((h, w), np.float32)
+    points = np.array([[(px - x0) * r, (py - y0) * r] for px, py in GLOVE_OUTLINE], np.float32)
+    cv2.fillPoly(template, [np.round(points * 8).astype(np.int32)], 1.0, lineType=cv2.LINE_AA, shift=3)
+    half = int(round(3.2 * r))
+    yy, xx = np.mgrid[-half:half + 1, -half:half + 1] / r
+    d = np.hypot(xx, yy)
+    angle = np.degrees(np.arctan2(yy, xx))
+    cuff = np.zeros(d.shape, np.uint8)
+    points = np.array([[px * r + half, py * r + half] for px, py in GLOVE_CUFF], np.float32)
+    cv2.fillPoly(cuff, [np.round(points * 8).astype(np.int32)], 1, shift=3)
+    near = d <= 2.2
+    cuff = cuff.astype(bool) & (d >= 1.05)
+    wrist = (d >= .95) & (d <= 1.2) & (angle >= 10) & (angle <= 50)
+    regions = dict(
+        ball=d <= .75,
+        disc=d <= .95,
+        sectors=[(d >= .5) & (d <= .95) & (angle % 360 >= a) & (angle % 360 < a + 45) for a in range(0, 360, 45)],
+        cuff=cuff,
+        fingers=(d >= 1.05) & (d <= 1.45) & (angle >= -15) & (angle <= 30),
+        wrist=wrist,
+        core=d <= .7,
+        hand=cuff | wrist,
+        never=near & ((xx <= -1.25) | (yy <= -1.2) | ((xx <= -.3) & (yy >= 1.0))),
+        far=(d >= 2.4) & (d <= 3.1))
+    return template, (-x0 * r, -y0 * r), half, regions
+
+
+def find_glove(roi: np.ndarray, radius: float) -> tuple[float, float] | None:
+    """The game's ball-in-hand glove on the table picture ``roi`` (balls of
+    ``radius`` px): the held cue ball's centre (roi px), else None.
+
+    The glove's outline (``GLOVE_OUTLINE``) is matched on what is white on
+    the table resampled to ``GLOVE_SCALE`` px radii, and its best matches are
+    tested by the white round them (see ``GLOVE_MATCH``). A glove fading in
+    or out is not white enough and is not found; nor on a white cloth."""
+    if radius <= 2 or roi.size == 0:
+        return None
+    f = GLOVE_SCALE / radius
+    small = cv2.resize(roi, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+    low = small.min(axis=2)
+    limit = max(float(np.median(low)) + GLOVE_WHITE_RISE, GLOVE_WHITE_MIN)
+    if limit >= 255:
+        return None
+    raw = (low > limit).astype(np.uint8)
+    white = cv2.morphologyEx(raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    # The game draws its lines over the glove (the aim line from the held
+    # ball, the ghost ring): thin white strokes between dark outlines, which
+    # the opening above takes out. Where one crosses the hand below right of
+    # the ball it took half of the wrist away; their pixels (long thin
+    # strokes, with their outlines) are left out of the white shares.
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(raw & (1 - white), connectivity=8)
+    strokes = [i for i in range(1, count)
+               if max(stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]) >= GLOVE_STROKE_LONG * GLOVE_SCALE]
+    known = 1 - cv2.dilate(np.isin(labels, strokes).astype(np.uint8),
+                           cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    template, (ox, oy), half, regions = _glove_masks()
+    if template.shape[0] >= white.shape[0] or template.shape[1] >= white.shape[1] or not white.any():
+        return None
+    match = np.nan_to_num(cv2.matchTemplate(white.astype(np.float32), template, cv2.TM_CCOEFF_NORMED),
+                          nan=0.0, posinf=0.0, neginf=0.0)
+    pad_white = np.pad(white, half).astype(bool)
+    pad_known = np.pad(known, half, constant_values=1).astype(bool)
+    pad_small = None   # the picture, for the colour tests, once one is needed
+    blank = int(round(1.5 * GLOVE_SCALE))
+    for _ in range(GLOVE_PEAKS):
+        _, score, _, (mx, my) = cv2.minMaxLoc(match)
+        if score < GLOVE_MATCH:
+            break
+        match[max(0, my - blank):my + blank + 1, max(0, mx - blank):mx + blank + 1] = -1
+        cx, cy = int(round(mx + ox)), int(round(my + oy))
+        win = pad_white[cy:cy + 2 * half + 1, cx:cx + 2 * half + 1]
+        seen = pad_known[cy:cy + 2 * half + 1, cx:cx + 2 * half + 1]
+        if win.shape != regions["ball"].shape:
+            continue
+
+        def share(region):
+            """White share of ``region`` where no game line lies."""
+            looked = region & seen
+            count = np.count_nonzero(looked)
+            return np.count_nonzero(win & looked) / count if count else 0.0
+
+        if share(regions["ball"]) < GLOVE_BALL or share(regions["cuff"]) < GLOVE_CUFF_SHARE:
+            continue
+        if sorted(share(sector) for sector in regions["sectors"])[1] < GLOVE_ROUND:
+            continue
+        fingers, wrist = share(regions["fingers"]), share(regions["wrist"])
+        if fingers < GLOVE_FINGERS or wrist < GLOVE_WRIST or score + fingers + wrist < GLOVE_HAND:
+            continue
+        if share(regions["never"]) > GLOVE_NEVER or share(regions["far"]) > GLOVE_FAR:
+            continue
+        if _glove_joined(win, seen, regions) < GLOVE_JOINED:
+            continue
+        if pad_small is None:
+            pad_small = np.pad(small, ((half, half), (half, half), (0, 0)))
+        if _glove_colourless(pad_small[cy:cy + 2 * half + 1, cx:cx + 2 * half + 1], win, regions):
+            return (cx + .5) / f - .5, (cy + .5) / f - .5
+    return None
+
+
+def _glove_joined(white: np.ndarray, seen: np.ndarray, regions: dict) -> float:
+    """Share of the white in the window's cuff and wrist that is one piece
+    (4-connected) with the ball's white, the piece holding most of it; game
+    lines (not ``seen``) count as white."""
+    pieces = cv2.connectedComponents((white | ~seen).astype(np.uint8), connectivity=4)[1]
+    ball, hand = pieces[regions["ball"] & white], pieces[regions["hand"] & white]
+    if ball.size == 0 or hand.size == 0:
+        return 0.0
+    return np.count_nonzero(hand == np.bincount(ball).argmax()) / hand.size
+
+
+def _glove_colourless(patch: np.ndarray, white: np.ndarray, regions: dict) -> bool:
+    """The colour tests of ``find_glove`` on the window round a candidate:
+    its white inside the ball colourless (``GLOVE_COLOUR``) and no band of
+    strong colour across the ball (``GLOVE_BAND_SHARE``)."""
+    inside = regions["disc"] & white
+    if not inside.any():
+        return False
+    colour = patch.max(axis=2).astype(np.int16) - patch.min(axis=2)
+    if float(colour[inside].mean()) > GLOVE_COLOUR:
+        return False
+    lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).astype(np.float32)
+    # (Colour narrower than half a radius left out: the stick's tip lying
+    # over the ball, the cloth's colour bleeding into its rim.)
+    strong = cv2.morphologyEx((np.hypot(lab[..., 1] - 128, lab[..., 2] - 128) >= GLOVE_BAND_CHROMA).astype(np.uint8),
+                              cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    return float(strong[regions["core"]].mean()) <= GLOVE_BAND_SHARE
+
+
+def on_glove(point, glove, radius: float) -> bool:
+    """Does ``point`` lie on the glove holding a ball at ``glove`` (both px),
+    within ``GLOVE_FOOTPRINT_PAD`` radii of its outline?"""
+    outline = np.array(GLOVE_OUTLINE, np.float32)
+    inside = cv2.pointPolygonTest(outline, ((point[0] - glove[0]) / radius, (point[1] - glove[1]) / radius), True)
+    return inside >= -GLOVE_FOOTPRINT_PAD
+
+
 def detect(frame: np.ndarray, table: tuple[int, int, int, int] | None = None) -> Detection:
     """Find the Miniclip felt, ball centers, and current game aim ray.
     ``table``: use this playing area instead of finding it (one held from an
@@ -5466,6 +5690,24 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
                                    float(np.mean((inner[:, 1] < 90) & (inner[:, 2] > 150))),
                                    float(np.mean((centre[:, 0] < 30) & (centre[:, 1] > 70) & (centre[:, 2] < 90)))))
             balls.append((*ball, "ball"))
+    # Ball in hand: the game's glove holds the cue ball. Circles on its hand
+    # and cuff are no balls, and the held ball is the cue ball whatever else
+    # looks like one (at the break a rack ball was taken: 7 of the 8 labelled
+    # gloves of the public Final set). It is centred where the glove holds
+    # it: on the 49 real gloves found, 0.07 radii from the labelled centre
+    # typically, 0.16 at most; the circle found on it, its rim half under the
+    # glove, 0.13 and up to 0.41 (and on synthetic tables one on the palm).
+    typical = min(tw, th) * GLOVE_TABLE_RADIUS
+    glove = find_glove(roi, typical)
+    held = None
+    if glove is not None:
+        gx, gy = glove[0] + x, glove[1] + y
+        kept = [(b, c) for b, c in zip(balls, cue_candidates) if not on_glove(c[:2], (gx, gy), typical)]
+        size = int(round(float(np.median([c[2] for _, c in kept])))) if kept else int(round(typical))
+        held = (int(round(gx)), int(round(gy)), size, 0.0, 255.0, 1.0, 0.0)
+        kept.append(((*held[:3], "ball"), held))
+        rim_open[held[:2]] = 0.0
+        balls, cue_candidates = [b for b, _ in kept], [c for _, c in kept]
     cue = None
     # The ghost ring when it was looked for anywhere on the table (frame px).
     ghost_ring = None
@@ -5571,6 +5813,8 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
                     and whitest[5] >= cue[5] + .15 and (colourless or whitest[3] <= cue[3] - 10)):
                 cue = whitest
         radius = float(np.median([b[2] for b in balls]))
+        if held is not None:
+            cue = held
         seen = far_ghost.get(id(cue)) if cue is not None else None
         # A ghost at the end of a ray counts once it passes the strict ring
         # test (a few ms around it): the game's object line from a struck
@@ -5620,7 +5864,7 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
                              and np.hypot(c[0] - ghost_ring[0], c[1] - ghost_ring[1]) <= radius * SHORT_RAY]
                     if close:
                         under = min(close, key=lambda c: np.hypot(c[0] - ghost_ring[0], c[1] - ghost_ring[1]))
-                if under is not None:
+                if under is not None and held is None:
                     cue = under
         if cue:
             cue_index = min(range(len(balls)), key=lambda i: np.hypot(balls[i][0]-cue[0], balls[i][1]-cue[1]))
@@ -5651,8 +5895,9 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
                 fx, fy, _ = refine_circle(clean, cue[0] - x, cue[1] - y, radius)
                 if np.hypot(fx - (cue[0] - x), fy - (cue[1] - y)) <= radius * .5:   # (the ring pulls a fit 6-7 px)
                     moved = (fx, fy)
-            if moved is not None:
+            if moved is not None and held is None:
                 # (The candidate tuple carries the colour measurements on.)
+                # A held ball's rim is half under the glove: its circle stays.
                 cue = (int(round(moved[0] + x)), int(round(moved[1] + y)), *cue[2:])
             if white_cloth is not None:
                 moved_balls = white_cloth_stripe_centres(white_cloth, balls, (x, y), cue[:2], confirmed_balls)
@@ -5768,7 +6013,7 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
 
         balls, shot = drop_ring_ball(balls, shot)
         ring_on_cue = None
-        if balls:
+        if balls and held is None:
             radius = float(np.median([b[2] for b in balls]))
             if ghost_ring is not None and np.hypot(cue[0] - ghost_ring[0], cue[1] - ghost_ring[1]) <= radius * RING_OVERLAP:
                 # The ring found on the table lies on the cue ball. Only a
@@ -5831,7 +6076,9 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
                          knock_paths=shot["knock"], deflect_paths=shot["deflect"],
                          chain_paths=shot["chain"],
                          eight=find_eight(frame, balls), ball_looks=looks_of(frame, balls),
-                         note=f"{shot['note']} · {len(balls)} ball candidates")
+                         in_hand=None if held is None else (float(cue[0]), float(cue[1])),
+                         note=f"{shot['note']} · {len(balls)} ball candidates"
+                              + (" · ball in hand" if held is not None else ""))
     balls = uniform_ball_size(balls)
     return Detection(table=table, balls=balls, power_slider=slider, eight=find_eight(frame, balls),
                      ball_looks=looks_of(frame, balls),
