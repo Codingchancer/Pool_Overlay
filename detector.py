@@ -1312,7 +1312,7 @@ def separate_cue_stick_detections(
                 continue
         kept.append((bx, by, br, kind))
     if dropped and distance is not None and not rings_only:
-        kept += balls_beside_stick_rings(dropped, kept, cue, aim, distance, offset, typical_r, rim_open)
+        kept += balls_beside_stick_rings(dropped, kept, cue, aim, distance, offset, typical_r, rim_open, body)
     return kept
 
 
@@ -1321,27 +1321,41 @@ def separate_cue_stick_detections(
 # than ~1.8 radii), and the joint is rightly dropped. Beside each circle the
 # filter drops, a ball-sized circle is fitted along the stick's axis
 # (centres STICK_BESIDE_STEPS radii from it, the fit reaching
-# STICK_BESIDE_REACH radii). It is a ball when its centre lies at least
-# STICK_BESIDE_MIN radii from the dropped circle (closer, it is the joint
-# again), non-cloth shows on both sides of the stick at it, the stick
-# beside it is narrower than a ball (``stick_half_width``), at least
-# STICK_BESIDE_RIM of its rim is a clear edge to cloth and STICK_BESIDE_CORE
-# of its middle is not cloth. Synthetic seed 40015 (the stripe 11 under a
-# joint): fits 0.04-0.18 radii from the ball, rim 0.62-0.81; beside joints
-# with no ball under them the rim was at most 0.39.
+# STICK_BESIDE_REACH radii, then let settle on the ball's rim within
+# STICK_BESIDE_SETTLE). It is a ball when non-cloth shows on both sides of
+# the stick at it, the stick beside it is narrower than a ball
+# (``stick_half_width``), at least STICK_BESIDE_RIM of its rim is a clear
+# edge to cloth, STICK_BESIDE_CORE of its middle is not cloth, and:
+# - its centre lies at least STICK_BESIDE_MIN radii from every dropped
+#   circle that is colourless (a joint: grey metal, saturation below
+#   STICK_JOINT_SAT; closer, it is the joint again, which with its dark
+#   outline and shadow passes for a ball-sized circle: on the black cloth
+#   its halo even gives it a clear rim). A coloured dropped circle can be
+#   the ball itself, shrunk by the joint across it (seed 40015 on green);
+# - at least STICK_BESIDE_BEYOND of its rim beyond the dropped circle and
+#   off the stick (STICK_BESIDE_BAND radii from its axis) is a clear edge:
+#   a circle fitted round a joint has cloth inside there.
+# Synthetic seed 40015 (the stripe 11 under a joint), 15 cloths: fits
+# 0.03-0.19 radii from the ball, rim beyond the joint 0.81-1.0; circles
+# found beside joints with no ball under them on the sweeps: 0.13-0.51.
 STICK_BESIDE_STEPS = (.6, .9, 1.2)
 STICK_BESIDE_REACH = .3
+STICK_BESIDE_SETTLE = .5
 STICK_BESIDE_MIN = .6
 STICK_BESIDE_RIM = .55
 STICK_BESIDE_CORE = .9
-STICK_BESIDE_SETTLE = .5
+STICK_BESIDE_BEYOND = .7
+STICK_BESIDE_BAND = .45
+STICK_JOINT_SAT = 60
 
 
 def _ball_under_stick(distance: np.ndarray, fx: float, fy: float, offset: tuple[int, int], cue, aim,
-                      r: float, balls) -> float | None:
+                      r: float, balls, ring, joints) -> float | None:
     """Rim share of a ball-sized circle at ROI (fx, fy) when it passes the
-    STICK_BESIDE_* tests for a ball under the stick, else None. ``balls``:
-    found balls it must not overlap (frame pixels)."""
+    STICK_BESIDE_* tests for a ball under the stick beside the dropped
+    circle ``ring`` (frame pixels, (x, y, r)), else None. ``balls``: found
+    balls it must not overlap; ``joints``: colourless dropped circles it
+    must not sit on (frame pixels)."""
     ux, uy = aim
     cx, cy, cr = cue
     h, w = distance.shape[:2]
@@ -1352,6 +1366,8 @@ def _ball_under_stick(distance: np.ndarray, fx: float, fy: float, offset: tuple[
     if -((gx - cx) * ux + (gy - cy) * uy) < cr * 1.35:
         return None
     if any(np.hypot(gx - b[0], gy - b[1]) < r * 1.6 for b in balls):
+        return None
+    if any(np.hypot(gx - j[0], gy - j[1]) < r * STICK_BESIDE_MIN for j in joints):
         return None
     if not _wider_than_stick(distance, fx, fy, ux, uy, r):
         return None
@@ -1367,21 +1383,40 @@ def _ball_under_stick(distance: np.ndarray, fx: float, fy: float, offset: tuple[
                        cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[0]
     if float(np.mean(inside > 8)) < STICK_BESIDE_CORE:
         return None
+    # The rim beyond the dropped circle and off the stick.
+    cos, sin = np.cos(_RIM_ANGLES), np.sin(_RIM_ANGLES)
+    px, py = gx + r * cos, gy + r * sin
+    beyond = ((np.hypot(px - ring[0], py - ring[1]) > ring[2] + r * .15)
+              & (np.abs((px - cx) * uy - (py - cy) * ux) > r * STICK_BESIDE_BAND))
+    if beyond.sum() < 12:
+        return None
+    outside = cv2.remap(distance, (fx + (r + 3) * cos[beyond]).astype(np.float32)[None],
+                        (fy + (r + 3) * sin[beyond]).astype(np.float32)[None], cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_REPLICATE)[0]
+    inner = cv2.remap(distance, (fx + (r - 3) * cos[beyond]).astype(np.float32)[None],
+                      (fy + (r - 3) * sin[beyond]).astype(np.float32)[None], cv2.INTER_LINEAR,
+                      borderMode=cv2.BORDER_REPLICATE)[0]
+    if float(np.mean(inner - outside > 8)) < STICK_BESIDE_BEYOND:
+        return None
     return rim
 
 
 def balls_beside_stick_rings(dropped, kept, cue, aim, distance: np.ndarray, offset: tuple[int, int],
-                             typical_r: float, rim_open: dict | None = None) -> list[tuple[int, int, int, str]]:
+                             typical_r: float, rim_open: dict | None = None,
+                             body: dict | None = None) -> list[tuple[int, int, int, str]]:
     """Balls lying under the stick beside the circles ``dropped`` as its
     rings (see STICK_BESIDE_*), in frame pixels; ``kept`` are the balls that
-    stay. Each one found gets its rim share in ``rim_open`` so a later pass
-    of the stick filter keeps it."""
+    stay, ``body`` the (saturation, value, white share) measured inside
+    circles (a circle without one counts as colourless). Each ball found
+    gets its rim share in ``rim_open`` so a later pass of the stick filter
+    keeps it."""
     ux, uy = aim
     smooth = cv2.GaussianBlur(distance, (0, 0), 1.0)
     found: list[tuple[int, int, int, str]] = []
     r = float(typical_r)
-    for dx, dy, _, _ in dropped:
-        lx, ly = dx - offset[0], dy - offset[1]
+    joints = [d for d in dropped if (body or {}).get((d[0], d[1]), (0.0, 0.0, 0.0))[0] < STICK_JOINT_SAT]
+    for ring in dropped:
+        lx, ly = ring[0] - offset[0], ring[1] - offset[1]
         fits = []
         for sign in (-1, 1):
             for step in STICK_BESIDE_STEPS:
@@ -1392,7 +1427,7 @@ def balls_beside_stick_rings(dropped, kept, cue, aim, distance: np.ndarray, offs
         # Best rim first; the first that passes (beside a joint the stick
         # reads wider at the best fit now and then: seed 40015 on lime).
         for _, fx, fy in sorted(fits, reverse=True):
-            rim = _ball_under_stick(distance, fx, fy, offset, cue, aim, r, list(kept) + found)
+            rim = _ball_under_stick(distance, fx, fy, offset, cue, aim, r, list(kept) + found, ring, joints)
             if rim is not None:
                 break
         else:
@@ -1402,11 +1437,10 @@ def balls_beside_stick_rings(dropped, kept, cue, aim, distance: np.ndarray, offs
         # ball itself, shrunk by the joint; from 1.2 radii along the axis
         # the fit stopped half a radius short).
         sx, sy = refit_centre(smooth, fx, fy, r, reach=r * STICK_BESIDE_SETTLE)
-        settled = _ball_under_stick(distance, sx, sy, offset, cue, aim, r, list(kept) + found)
+        settled = _ball_under_stick(distance, sx, sy, offset, cue, aim, r, list(kept) + found, ring, joints)
         if settled is not None:
             fx, fy, rim = sx, sy, settled
-        gx, gy = fx + offset[0], fy + offset[1]
-        ball = (int(round(gx)), int(round(gy)), int(round(r)), "ball")
+        ball = (int(round(fx + offset[0])), int(round(fy + offset[1])), int(round(r)), "ball")
         found.append(ball)
         if rim_open is not None:
             rim_open[ball[:2]] = rim
@@ -5878,7 +5912,9 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
                     else felt_distance_image(roi, cv2.cvtColor(roi, cv2.COLOR_BGR2HSV), as_float=True),
                     offset=(x, y), body={(c[0], c[1]): (c[3], c[4], c[5]) for c in cue_candidates},
                     confirmed=confirmed_balls, white_cloth=white_cloth is not None, rings_only=not fresh)
-                if len(filtered) != len(balls):
+                # (Not only a count: one circle dropped and a ball found
+                # under the stick beside it is a change too.)
+                if filtered != balls:
                     return filtered, predict_shot(roi, table, filtered, cue[:3], frame=frame)
             return balls, shot
 
