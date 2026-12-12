@@ -20,6 +20,7 @@ Border rules:
 ## In progress
 | Task | Area | Who | Branch |
 |---|---|---|---|
+| Shot recommender, step 3: bank shots (object ball off a cushion), kicks (cue ball off a cushion first) and combinations, so a layout with no straight pot still gets a shot | detector (`shot_finder.py`, `shot_finder_check.py`; + drawing in `capture.py` with the user's OK) | Jartartarta | `jartartarta/banks-kicks-combos` |
 
 ## Next — Jartartarta (detector / precision)
 - [ ] **Black 8 leftovers:** an 8 frozen beside other balls or the cushion whose highlight's bright piece joins theirs (14 of 250 synthetic black frames); with the old flat look (badge up) the badge can be read as the highlight (8 placed ~0.6 radii off); a ghost ring drawn red (a foul shot) can pass for a highlight on a black table when no ghost is found. Check on a live black table.
