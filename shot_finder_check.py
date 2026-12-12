@@ -1,19 +1,30 @@
 """Check the shot recommender (``shot_finder``) on synthetic tables.
 
 For random layouts (``fake_game.random_scene``, exact ball positions) every
-recommended shot is played three ways:
+recommended shot (straight pots, banks, kicks and combinations) is played
+three ways:
 
-* exact geometry (``fake_game.truth_pot``, independent of the detector's
-  pocket code): aimed at the middle of its window, does the ball drop in the
-  recommended pocket?
-* aim error: aimed at the middle plus a random error of ``AIM_SPREAD_DEG``
-  (typical), how often does it drop, against the chance shown?
+* exact geometry (``fake_game.truth_path`` and ``truth_pot``: mirror bounces,
+  independent of the finder's own code): aimed at the middle of its window,
+  does the cue ball hit the shot's first ball (off its cushion in a kick), a
+  combination's first ball the potted one, and does that drop in the
+  recommended pocket (off its cushion in a bank)?
+* aim and reading error: aimed at the middle plus a random error of
+  ``AIM_SPREAD_DEG`` (typical), on the layout with the cue ball and every
+  ball moved ``POSITION_SPREAD_RADII`` (typical, each way) as the detector
+  reads them off, how often does it drop, against the chance shown (before
+  the rebound's share)?
 * the simulator's physics (``pool_physics``, its own pockets and collisions,
   power from ``sim_game``'s rule, then 80% and 95% when the ball stops
-  short: power is not part of a recommendation yet): does the ball drop, and does the cue ball
-  follow it when no scratch was warned of?
+  short: power is not part of a recommendation yet): does the ball drop, and
+  does the cue ball follow it when no scratch was warned of? Banks and kicks
+  are played twice: with the simulator's cushion (0.84 of the speed across it
+  kept, friction along it: it sends a ball back nearer straight out than a
+  mirror) and with a mirror cushion (all the speed kept, no friction), as the
+  finder plans them. Which of the two the game is like is not measured yet.
 
     python shot_finder_check.py --count 300
+    python shot_finder_check.py --count 300 --kinds straight     # as before banks
 """
 
 from __future__ import annotations
@@ -22,15 +33,18 @@ import argparse
 import math
 import sys
 import time
+from collections import defaultdict
+from types import SimpleNamespace
 
 import numpy as np
 
 import fake_game
 from pool_physics import Ball as PhysicsBall, simulate_shot
-from shot_finder import AIM_SPREAD_DEG, find_shots
+from shot_finder import AIM_SPREAD_DEG, KINDS, POSITION_SPREAD_RADII, find_shots
 from sim_game import PHYSICS_WIDTH
 
 SHOT_KINDS = ("pot", "cut", "bank", "scatter", "rack")
+MIRROR_CUSHION = dict(cushion_restitution=1.0, cushion_friction=0.0)
 
 
 def _power(table, reach: float, dist: float, cut: float) -> float:
@@ -43,45 +57,96 @@ def _power(table, reach: float, dist: float, cut: float) -> float:
     return float(np.clip((v_start - 150) / 480, .2, .8))
 
 
-def _object_direction(cue, aim_deg, ball, radius):
-    """Exact contact for the cue ball sent along ``aim_deg`` at ``ball``."""
-    ux, uy = math.cos(math.radians(aim_deg)), math.sin(math.radians(aim_deg))
-    dx, dy = ball[0] - cue[0], ball[1] - cue[1]
-    along = dx * ux + dy * uy
-    across2 = dx * dx + dy * dy - along * along
-    if along <= 0 or across2 >= (2 * radius) ** 2:
-        return None
-    s = along - math.sqrt((2 * radius) ** 2 - across2)
-    gx, gy = cue[0] + ux * s, cue[1] + uy * s
-    n = math.hypot(ball[0] - gx, ball[1] - gy)
-    return (ball[0] - gx) / n, (ball[1] - gy) / n
+def _length(points) -> float:
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points, points[1:]))
 
 
-def _truth_drops(scene, number, aim_deg, others, pocket):
-    ball = scene.balls[number]
-    direction = _object_direction(scene.cue, aim_deg, ball, scene.radius)
-    if direction is None:
+def _unit(dx: float, dy: float):
+    n = math.hypot(dx, dy)
+    return dx / n, dy / n
+
+
+def _touched(point, balls: dict, radius: float):
+    """The number of the ball a moving ball's centre at ``point`` touches."""
+    return min(balls, key=lambda n: abs(math.hypot(balls[n][0] - point[0], balls[n][1] - point[1]) - 2 * radius))
+
+
+def _truth_drops(scene, shot, number: int, first: int, aim_deg: float) -> bool:
+    """Does ``shot`` pot ball ``number`` (first hitting ball ``first``) on the
+    exact geometry, the cue ball sent along ``aim_deg``?"""
+    r, table, balls = scene.radius, scene.table, scene.balls
+    a = math.radians(aim_deg)
+    kick = shot.kind == "kick"
+    points, stop = fake_game.truth_path(scene.cue, (math.cos(a), math.sin(a)), table, r,
+                                        bounces=1 if kick else 0, balls=list(balls.values()))
+    if stop != "ball" or len(points) != (3 if kick else 2) or _touched(points[-1], balls, r) != first:
         return False
-    outcome, where, _ = fake_game.truth_pot(ball, direction, scene.table, scene.radius, balls=others, bounces=0)
-    return outcome == "pot" and where is not None and math.hypot(where[0] - pocket[0], where[1] - pocket[1]) < 3
+    direction = _unit(balls[first][0] - points[-1][0], balls[first][1] - points[-1][1])
+    if shot.kind == "combo":
+        rest = {n: p for n, p in balls.items() if n != first}
+        points, stop = fake_game.truth_path(balls[first], direction, table, r, bounces=0, balls=list(rest.values()))
+        if stop != "ball" or _touched(points[-1], rest, r) != number:
+            return False
+        direction = _unit(balls[number][0] - points[-1][0], balls[number][1] - points[-1][1])
+    others = [p for n, p in balls.items() if n not in (number, first)]
+    outcome, where, _ = fake_game.truth_pot(balls[number], direction, table, r, balls=others,
+                                            bounces=1 if shot.kind == "bank" else 0)
+    return outcome == "pot" and where is not None and math.hypot(where[0] - shot.pocket[0],
+                                                                 where[1] - shot.pocket[1]) < 3
 
 
-def _physics(scene, aim_deg, power):
+def _physics(scene, aim_deg, power, cushion=None):
     x0, y0, w, h = scene.table
     scale = PHYSICS_WIDTH / w
     order = [0] + sorted(scene.balls)
     points = [scene.cue] + [scene.balls[n] for n in order[1:]]
     balls = [PhysicsBall(n, (px - x0) * scale, (py - y0) * scale, scene.radius * scale)
              for n, (px, py) in zip(order, points)]
-    result = simulate_shot(balls, (0.0, 0.0, w * scale, h * scale), aim_deg, power)
+    result = simulate_shot(balls, (0.0, 0.0, w * scale, h * scale), aim_deg, power, **(cushion or {}))
     return result.first_contact, set(result.pocket_order)
 
 
-def run(count: int, seed0: int = 0, quiet: bool = False) -> dict:
+def _play_in_physics(scene, shot, number: int, cushion=None):
+    """(first ball hit, balls potted) with the power that pots ``number``, if
+    any does."""
+    reach = _length(shot.cue_path) if shot.cue_path else math.hypot(shot.ghost[0] - scene.cue[0],
+                                                                      shot.ghost[1] - scene.cue[1])
+    dist = _length(shot.ball_path) + _length(shot.first_path)
+    cut = shot.cut_deg
+    if shot.kind == "combo":
+        (fx, fy), (ax, ay) = shot.first_path
+        u, v = _unit(ax - fx, ay - fy), _unit(shot.ball[0] - ax, shot.ball[1] - ay)
+        cut = math.degrees(math.acos(max(-1.0, min(1.0, math.cos(math.radians(cut)) * (u[0] * v[0] + u[1] * v[1])))))
+    for power in (_power(scene.table, reach, dist, cut), .8, .95):
+        first, dropped = _physics(scene, shot.aim_deg, power, cushion)
+        if number in dropped:
+            break
+    return first, dropped
+
+
+def _read_off(scene, rng):
+    """The layout as it may really be when the detector read ``scene``: the
+    cue ball and every ball ``POSITION_SPREAD_RADII`` off (typical, each way)."""
+    spread = POSITION_SPREAD_RADII * scene.radius
+
+    def moved(point):
+        return float(point[0] + rng.normal(0, spread)), float(point[1] + rng.normal(0, spread))
+
+    return SimpleNamespace(table=scene.table, radius=scene.radius, cue=moved(scene.cue),
+                           balls={n: moved(p) for n, p in scene.balls.items()})
+
+
+def _number(scene, ball) -> int:
+    return next(n for n, p in scene.balls.items() if math.hypot(p[0] - ball[0], p[1] - ball[1]) < 1e-6)
+
+
+def run(count: int, seed0: int = 0, quiet: bool = False, kinds=KINDS) -> dict:
     rng = np.random.default_rng(12345)
     stats = dict(scenes=0, with_shot=0, shots=0, truth_ok=0, noisy=0, noisy_pot=0, chance_sum=0.0,
                  physics_ok=0, physics_first=0, scratch_warned=0, scratch_unwarned=0, top_physics_ok=0,
-                 seconds=0.0)
+                 seconds=0.0, low=0)
+    by_kind = defaultdict(lambda: defaultdict(float))
+    stats["kinds"] = by_kind
     for i in range(count):
         seed = seed0 + i
         scene = fake_game.random_scene(seed, SHOT_KINDS[i % len(SHOT_KINDS)])
@@ -89,42 +154,48 @@ def run(count: int, seed0: int = 0, quiet: bool = False) -> dict:
         balls = [(*scene.balls[n], scene.radius) for n in numbers]
         targets = [k for k, n in enumerate(numbers) if n != 8] or list(range(len(numbers)))
         started = time.perf_counter()
-        shots = find_shots(scene.table, (*scene.cue, scene.radius), balls, targets, radius=scene.radius)
+        shots = find_shots(scene.table, (*scene.cue, scene.radius), balls, targets, radius=scene.radius,
+                           kinds=kinds)
         stats["seconds"] += time.perf_counter() - started
         stats["scenes"] += 1
         stats["with_shot"] += bool(shots)
         for rank, shot in enumerate(shots):
-            number = next(n for n in numbers if math.hypot(scene.balls[n][0] - shot.ball[0],
-                                                           scene.balls[n][1] - shot.ball[1]) < 1e-6)
-            others = [p for n, p in scene.balls.items() if n != number]
+            number = _number(scene, shot.ball)
+            first = _number(scene, shot.first) if shot.first is not None else number
+            kind = by_kind[shot.kind]
             stats["shots"] += 1
-            truth = _truth_drops(scene, number, shot.aim_deg, others, shot.pocket)
+            kind["shots"] += 1
+            stats["low"] += shot.chance < .05
+            truth = _truth_drops(scene, shot, number, first, shot.aim_deg)
             stats["truth_ok"] += truth
+            kind["truth_ok"] += truth
             for _ in range(20):
                 aim = shot.aim_deg + float(rng.normal(0, AIM_SPREAD_DEG))
+                dropped = _truth_drops(_read_off(scene, rng), shot, number, first, aim)
                 stats["noisy"] += 1
-                stats["noisy_pot"] += _truth_drops(scene, number, aim, others, shot.pocket)
-            stats["chance_sum"] += shot.chance * 20
-            reach = math.hypot(shot.ghost[0] - scene.cue[0], shot.ghost[1] - scene.cue[1])
-            dist = math.hypot(shot.pocket[0] - shot.ball[0], shot.pocket[1] - shot.ball[1])
-            # Power is not part of the recommendation yet (the power task):
-            # the rule's power, else stronger, until the ball drops.
-            for power in (_power(scene.table, reach, dist, shot.cut_deg), .8, .95):
-                first, dropped = _physics(scene, shot.aim_deg, power)
-                if number in dropped:
-                    break
-            stats["physics_first"] += first == number
+                stats["noisy_pot"] += dropped
+                kind["noisy_pot"] += dropped
+            aim_chance = shot.aim_chance if shot.aim_chance is not None else shot.chance
+            stats["chance_sum"] += aim_chance * 20
+            kind["aim_chance_sum"] += aim_chance
+            kind["chance_sum"] += shot.chance
+            hit, dropped = _play_in_physics(scene, shot, number)
+            stats["physics_first"] += hit == first
             ok = number in dropped
             stats["physics_ok"] += ok
+            kind["physics_ok"] += ok
             stats["top_physics_ok"] += ok and rank == 0
+            if shot.kind in ("bank", "kick"):
+                _, mirror_dropped = _play_in_physics(scene, shot, number, MIRROR_CUSHION)
+                kind["mirror_ok"] += number in mirror_dropped
             if 0 in dropped:
                 stats["scratch_warned" if shot.scratch else "scratch_unwarned"] += 1
+            label = f"seed {seed}: {shot.kind} ball {number}" + (f" by {first}" if first != number else "") + \
+                f" pocket {shot.pocket_index}"
             if not quiet and not ok:
-                print(f"seed {seed}: ball {number} pocket {shot.pocket_index} stays out in the physics "
-                      f"(cut {shot.cut_deg:.1f}, window {shot.window_deg:.2f} deg)")
+                print(f"{label} stays out in the physics (cut {shot.cut_deg:.1f}, window {shot.window_deg:.2f} deg)")
             if not quiet and not truth:
-                print(f"seed {seed}: ball {number} pocket {shot.pocket_index} misses on the exact geometry "
-                      f"(window {shot.window_deg:.2f} deg, cut {shot.cut_deg:.1f})")
+                print(f"{label} misses on the exact geometry (window {shot.window_deg:.2f} deg, cut {shot.cut_deg:.1f})")
     return stats
 
 
@@ -133,17 +204,30 @@ def main(argv=None) -> int:
     parser.add_argument("--count", type=int, default=200)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--kinds", default=",".join(KINDS), help="of " + ", ".join(KINDS))
     args = parser.parse_args(argv)
-    s = run(args.count, args.seed, args.quiet)
-    shots = max(1, s["shots"])
+    s = run(args.count, args.seed, args.quiet, tuple(args.kinds.split(",")))
     print(f"{s['scenes']} layouts, {s['with_shot']} with a shot, {s['shots']} shots shown "
-          f"({1000 * s['seconds'] / max(1, s['scenes']):.1f} ms a layout)")
+          f"({1000 * s['seconds'] / max(1, s['scenes']):.1f} ms a layout; {s['low']} below 5%, "
+          f"shown as nothing better was found)")
     print(f"exact geometry, aimed at the window's middle: {s['truth_ok']}/{s['shots']} drop")
-    print(f"with aim error ({AIM_SPREAD_DEG} deg typical): {s['noisy_pot']}/{s['noisy']} drop, "
-          f"chance shown {s['chance_sum'] / max(1, s['noisy']):.1%} on average")
-    print(f"physics: {s['physics_ok']}/{s['shots']} drop ({s['physics_first']} hit the ball first), "
+    print(f"with aim error ({AIM_SPREAD_DEG} deg typical) and balls read {POSITION_SPREAD_RADII} radii off: "
+          f"{s['noisy_pot']}/{s['noisy']} drop, "
+          f"chance from the aim window {s['chance_sum'] / max(1, s['noisy']):.1%} on average")
+    print(f"physics: {s['physics_ok']}/{s['shots']} drop ({s['physics_first']} hit the first ball first), "
           f"best shot {s['top_physics_ok']}/{s['with_shot']}; cue ball potted {s['scratch_warned']} warned, "
           f"{s['scratch_unwarned']} not warned")
+    for name in KINDS:
+        k = s["kinds"].get(name)
+        if not k:
+            continue
+        n = int(k["shots"])
+        line = (f"  {name}: {n} shown, chance {k['chance_sum'] / n:.0%} on average (aim window "
+                f"{k['aim_chance_sum'] / n:.0%}, with aim and reading error {k['noisy_pot'] / (20 * n):.0%} drop); "
+                f"exact {int(k['truth_ok'])}/{n}, physics {int(k['physics_ok'])}/{n}")
+        if name in ("bank", "kick"):
+            line += f", mirror cushion {int(k['mirror_ok'])}/{n}"
+        print(line)
     return 0
 
 

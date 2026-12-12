@@ -1,4 +1,5 @@
-"""Shot recommender, step 1 (``shot_finder``): straight pots ranked by their aim window."""
+"""Shot recommender (``shot_finder``): straight pots, banks, kicks and
+combinations ranked by their aim window."""
 import math
 import os
 import unittest
@@ -24,6 +25,14 @@ R = 15.0
 def _pocket(table, index):
     from detector import pocket_holes
     return pocket_holes(table)[index][:2]
+
+
+def _shot_for(rec, table, cue, balls, radius):
+    """The ``_Shot`` a recommendation was measured on."""
+    def index(ball):
+        return next(i for i, b in enumerate(balls) if math.hypot(b[0] - ball[0], b[1] - ball[1]) < 1e-6)
+    return shot_finder._Shot(table, cue[:2], [b[:3] for b in balls], index(rec.ball), rec.pocket_index, radius,
+                             rec.kind, rec.cushion, index(rec.first))
 
 
 class StraightPotTest(unittest.TestCase):
@@ -56,14 +65,15 @@ class StraightPotTest(unittest.TestCase):
         ball = (600.0, 350.0, R)
         cue = (300.0, 350.0, R)
         block = (450.0, 350.0, R)
-        self.assertEqual(find_shots(TABLE, cue, [ball, block], targets=[0], radius=R, show=10), [])
+        self.assertEqual(find_shots(TABLE, cue, [ball, block], targets=[0], radius=R, show=10,
+                                    kinds=("straight", "bank", "combo")), [])
 
     def test_cut_thinner_than_the_limit_is_not_offered(self):
         px, py = _pocket(TABLE, 1)  # top middle
         ball = (px, py + 150, R)
         # The cue ball beside the ball, level with it: the pot needs a 90 deg cut.
         cue = (px + 300, py + 150, R)
-        shots = find_shots(TABLE, cue, [ball], radius=R, show=10)
+        shots = find_shots(TABLE, cue, [ball], radius=R, show=10, kinds=("straight",))
         self.assertNotIn(1, [s.pocket_index for s in shots])
 
     def test_middle_pocket_turns_away_a_ball_coming_in_at_a_steep_angle(self):
@@ -79,15 +89,18 @@ class StraightPotTest(unittest.TestCase):
         self.assertEqual(points[4], (TABLE[0] + TABLE[2] / 2, TABLE[1] + TABLE[3] - R))
 
     def test_window_middle_drops_and_its_edges_bound_it(self):
-        scene = fake_game.random_scene(3, "scatter")
-        numbers = sorted(scene.balls)
-        balls = [(*scene.balls[n], scene.radius) for n in numbers]
-        for shot in find_shots(scene.table, (*scene.cue, scene.radius), balls, radius=scene.radius, show=6):
-            target = balls.index(shot.ball)
-            check = shot_finder._Shot(scene.table, scene.cue, balls, target, shot.pocket_index, scene.radius)
-            self.assertTrue(check.pots(shot.aim_deg))
-            self.assertTrue(check.pots(shot.window[0] + 1e-3) and check.pots(shot.window[1] - 1e-3))
-            self.assertFalse(check.pots(shot.window[0] - .02) and check.pots(shot.window[1] + .02))
+        kinds = set()
+        for seed in (3, 10, 20, 39):
+            scene = fake_game.random_scene(seed, ("pot", "cut", "bank", "scatter", "rack")[seed % 5])
+            numbers = sorted(scene.balls)
+            balls = [(*scene.balls[n], scene.radius) for n in numbers]
+            for shot in find_shots(scene.table, (*scene.cue, scene.radius), balls, radius=scene.radius, show=6):
+                kinds.add(shot.kind)
+                check = _shot_for(shot, scene.table, scene.cue, balls, scene.radius)
+                self.assertTrue(check.pots(shot.aim_deg), (seed, shot.kind))
+                self.assertTrue(check.pots(shot.window[0] + 1e-3) and check.pots(shot.window[1] - 1e-3))
+                self.assertFalse(check.pots(shot.window[0] - .02) and check.pots(shot.window[1] + .02))
+        self.assertEqual(kinds, set(shot_finder.KINDS))
 
     def test_shallow_pot_past_the_near_jaw_is_offered(self):
         """A ball going into a corner at ~16 deg to the cushion drops only when
@@ -98,11 +111,12 @@ class StraightPotTest(unittest.TestCase):
         cue = (196.0, 402.0, R)
         ux, uy = shot_finder._unit(px - ball[0], py - ball[1])
         self.assertFalse(ball_drops(ball[:2], (ux, uy), 2, TABLE, R, []))   # the centre line: the jaw
-        shots = [s for s in find_shots(TABLE, cue, [ball], radius=R, show=10) if s.pocket_index == 2]
+        shots = [s for s in find_shots(TABLE, cue, [ball], radius=R, show=10, kinds=("straight",))
+                 if s.pocket_index == 2]
         self.assertEqual(len(shots), 1)
         check = shot_finder._Shot(TABLE, cue[:2], [ball], 0, 2, R)
         self.assertTrue(check.pots(shots[0].aim_deg))
-        _, direction, _, _ = check.contact(shots[0].aim_deg)
+        direction = check.contact(shots[0].aim_deg)[1]
         self.assertTrue(ball_drops(ball[:2], direction, 2, TABLE, R, []))
         self.assertGreater(shots[0].chance, shot_finder.MIN_CHANCE)
 
@@ -112,6 +126,106 @@ class StraightPotTest(unittest.TestCase):
         shots = find_shots(scene.table, (*scene.cue, scene.radius), balls, radius=scene.radius, show=10)
         self.assertEqual([s.chance for s in shots], sorted((s.chance for s in shots), reverse=True))
         self.assertTrue(all(s.chance >= shot_finder.MIN_CHANCE for s in shots))
+
+
+def _truth_pots(shot, cue, balls, number):
+    """Does ``shot`` pot ``balls[number]`` on the exact geometry
+    (``fake_game.truth_path`` / ``truth_pot``, mirror bounces)?"""
+    import shot_finder_check
+    scene = SimpleNamespace(table=TABLE, radius=R, cue=cue[:2], balls={i: b[:2] for i, b in enumerate(balls)})
+    first = next(i for i, b in enumerate(balls) if math.hypot(b[0] - shot.first[0], b[1] - shot.first[1]) < 1e-6)
+    return shot_finder_check._truth_drops(scene, shot, number, first, shot.aim_deg)
+
+
+class BanksKicksAndCombinationsTest(unittest.TestCase):
+    """Shots off one cushion and through a second ball: when no straight pot
+    is there, a layout still gets a shot (the user: "EVERYTHING IS
+    POTTABLE")."""
+
+    def test_a_bank_bounces_off_the_cushion_and_drops(self):
+        ball, cue = (450.0, 250.0, R), (420.0, 140.0, R)
+        shots = find_shots(TABLE, cue, [ball], radius=R, show=10, kinds=("bank",))
+        bank = next(s for s in shots if s.pocket_index == 2)
+        self.assertEqual((bank.kind, bank.cushion, len(bank.ball_path)), ("bank", 3, 3))
+        self.assertAlmostEqual(bank.ball_path[1][1], TABLE[1] + TABLE[3] - R, places=6)   # on the cushion line
+        self.assertTrue(_truth_pots(bank, cue, [ball], 0))
+        self.assertLess(bank.chance, bank.aim_chance)   # the rebound's share
+
+    def test_a_kick_reaches_a_ball_hidden_behind_another(self):
+        ball, cue, block = (800.0, 300.0, R), (250.0, 300.0, R), (450.0, 300.0, R)
+        self.assertEqual(find_shots(TABLE, cue, [ball, block], targets=[0], radius=R, show=10,
+                                    kinds=("straight", "bank")), [])
+        shots = find_shots(TABLE, cue, [ball, block], targets=[0], radius=R, show=10)
+        self.assertTrue(shots)
+        for kick in shots:
+            self.assertEqual(kick.kind, "kick")
+            self.assertEqual(len(kick.cue_path), 3)
+            self.assertIn(round(kick.cue_path[1][1], 6), (TABLE[1] + R, TABLE[1] + TABLE[3] - R))
+            self.assertTrue(_truth_pots(kick, cue, [ball, block], 0))
+
+    def test_a_combination_through_the_ball_in_front_of_the_pocket(self):
+        px, py = _pocket(TABLE, 2)
+        d = (-1 / math.sqrt(2), 1 / math.sqrt(2))
+        near, far = (px + 260 * d[0], py + 260 * d[1], R), (px + 330 * d[0], py + 330 * d[1], R)
+        cue = (px + 480 * d[0] - 20, py + 480 * d[1] - 10, R)
+        shots = find_shots(TABLE, cue, [far, near], radius=R, show=10)
+        combo = shots[0]
+        self.assertEqual((combo.kind, combo.pocket_index, combo.first, combo.ball), ("combo", 2, far, near))
+        (sx, sy), (ex, ey) = combo.first_path
+        self.assertEqual((sx, sy), far[:2])
+        self.assertAlmostEqual(math.hypot(near[0] - ex, near[1] - ey), 2 * R, places=6)   # touching it
+        self.assertTrue(_truth_pots(combo, cue, [far, near], 1))
+        # The straight pots of either ball in that pocket are blocked.
+        self.assertNotIn(2, [s.pocket_index for s in find_shots(TABLE, cue, [far, near], radius=R, show=10,
+                                                                 kinds=("straight",))])
+
+    def test_a_bank_back_into_the_cue_ball_is_not_offered(self):
+        """A ball near the cushion banked almost straight back: it comes off
+        the cushion into the cue ball that hit it (a kiss)."""
+        ball = (1020.0, 555.0, R)
+        ux, uy = shot_finder._unit(1110 - 1020, 1080 - 555)
+        cue = (1020 - 230 * ux, 555 - 230 * uy, R)
+
+        def banks():
+            return [s for s in find_shots(TABLE, cue, [ball], radius=R, show=10, kinds=("bank",))
+                    if s.pocket_index == 2 and s.cushion == 3]
+
+        self.assertEqual(banks(), [])
+        real = shot_finder._kisses
+        shot_finder._kisses = lambda *args: False
+        try:
+            self.assertTrue(banks())   # it pots on its own: the kiss is what rules it out
+        finally:
+            shot_finder._kisses = real
+
+    def test_with_nothing_above_the_least_chance_the_best_shows_alone(self):
+        ball, cue = (450.0, 250.0, R), (420.0, 140.0, R)
+        shots = find_shots(TABLE, cue, [ball], radius=R, show=10)
+        real = shot_finder.MIN_CHANCE
+        shot_finder.MIN_CHANCE = 1.01
+        try:
+            self.assertEqual(find_shots(TABLE, cue, [ball], radius=R, show=10), shots[:1])
+        finally:
+            shot_finder.MIN_CHANCE = real
+
+    def test_a_combination_is_lined_up_on_its_first_ball(self):
+        px, py = _pocket(TABLE, 2)
+        d = (-1 / math.sqrt(2), 1 / math.sqrt(2))
+        near, far = (px + 260 * d[0], py + 260 * d[1], R), (px + 330 * d[0], py + 330 * d[1], R)
+        cue = (px + 480 * d[0] - 20, py + 480 * d[1] - 10, R)
+        combo = find_shots(TABLE, cue, [far, near], radius=R, show=10)[0]
+        ghost = (*combo.ghost, R)
+        self.assertTrue(lined_up([combo], cue, ghost, far)[0].lined_up)
+        self.assertFalse(lined_up([combo], cue, ghost, near)[0].lined_up)
+
+    def test_a_kick_is_lined_up_with_the_games_ring_at_the_cushion(self):
+        ball, cue, block = (800.0, 300.0, R), (250.0, 300.0, R), (450.0, 300.0, R)
+        kick = find_shots(TABLE, cue, [ball, block], targets=[0], radius=R)[0]
+        # Aimed into a cushion the game draws its ring there, touching nothing.
+        self.assertTrue(lined_up([kick], cue, (*kick.cue_path[1], R), None)[0].lined_up)
+        # A ring drawn past the bounce, at the ball, is mirrored back.
+        self.assertTrue(lined_up([kick], cue, (*kick.ghost, R), ball)[0].lined_up)
+        self.assertFalse(lined_up([kick], cue, (kick.cue_path[1][0] + 60, kick.cue_path[1][1], R), None)[0].lined_up)
 
 
 class TargetsAndLiningUpTest(unittest.TestCase):
@@ -268,10 +382,18 @@ class RealGameFrameTest(unittest.TestCase):
 class SyntheticTablesTest(unittest.TestCase):
     def test_recommended_shots_drop_on_the_exact_geometry_and_in_the_physics(self):
         import shot_finder_check
-        stats = shot_finder_check.run(40, quiet=True)
-        self.assertGreater(stats["shots"], 60)
+        stats = shot_finder_check.run(60, quiet=True)
+        kinds = stats["kinds"]
+        self.assertGreater(stats["shots"], 100)
         self.assertEqual(stats["truth_ok"], stats["shots"])
-        self.assertGreaterEqual(stats["physics_ok"], .95 * stats["shots"])
+        # Straight pots and combinations in the simulator's physics; banks
+        # and kicks with a mirror cushion, as they are planned (the
+        # simulator's own sends a ball back nearer straight out).
+        for name in ("straight", "combo"):
+            self.assertGreaterEqual(kinds[name]["physics_ok"], .95 * kinds[name]["shots"], name)
+        for name in ("bank", "kick"):
+            self.assertGreater(kinds[name]["shots"], 0, name)
+            self.assertGreaterEqual(kinds[name]["mirror_ok"], .85 * kinds[name]["shots"], name)
         # The chance shown is honest: noisy aims drop about that often.
         self.assertLess(abs(stats["noisy_pot"] / stats["noisy"] - stats["chance_sum"] / stats["noisy"]), .12)
 
@@ -303,6 +425,58 @@ class DrawingTest(unittest.TestCase):
         self.assertEqual(again.table, detection.table)
         self.assertEqual(len(again.balls), len(detection.balls))
         self.assertLessEqual(math.hypot(again.ghost[0] - detection.ghost[0], again.ghost[1] - detection.ghost[1]), 2)
+
+    def test_banks_kicks_and_combinations_are_drawn(self):
+        """A bank bends at its cushion, a kick's path from the cue ball is as
+        strong as the ball's with a ring where it meets the cushion, a
+        combination shows its first ball's line; in the guide's colours only
+        (no white or grey) and no stronger than the guide."""
+        from detector import Detection
+        from capture import GUIDE_ALPHA, RECOMMEND_COLOUR
+
+        bank = find_shots(TABLE, (420.0, 140.0, R), [(450.0, 250.0, R)], radius=R, show=10, kinds=("bank",))[0]
+        kick = find_shots(TABLE, (250.0, 300.0, R), [(800.0, 300.0, R), (450.0, 300.0, R)], targets=[0], radius=R)[0]
+        px, py = _pocket(TABLE, 2)
+        d = (-1 / math.sqrt(2), 1 / math.sqrt(2))
+        combo = find_shots(TABLE, (px + 480 * d[0] - 20, py + 480 * d[1] - 10, R),
+                           [(px + 330 * d[0], py + 330 * d[1], R), (px + 260 * d[0], py + 260 * d[1], R)], radius=R)[0]
+        w, h = 1200, 700
+
+        def drawn(shot, cue):
+            """The shot's own pixels: the layer where it differs from the guide without it."""
+            def layer(recommendations):
+                return main.render_guide_layer(Detection(table=TABLE, cue=cue, recommendations=recommendations),
+                                               w, h, adjusting=False, active=True)
+            with_shot, without = layer([shot]), layer([])
+            changed = (with_shot != without).any(axis=2)
+            # Crossing lines are not summed: no pixel of the shot is more
+            # opaque than one line, or than the guide was there already.
+            self.assertTrue(np.all(with_shot[changed, 3] <= np.maximum(GUIDE_ALPHA, without[changed, 3])), shot.kind)
+            return np.where(changed[:, :, None], with_shot, 0)
+
+        def near(layer, point, reach):
+            x, y = (int(round(v)) for v in point)
+            return int((layer[max(0, y - reach):y + reach + 1, max(0, x - reach):x + reach + 1, 3] > 0).sum())
+
+        for shot, cue in ((bank, (420.0, 140.0, R)), (kick, (250.0, 300.0, R)),
+                          (combo, (px + 480 * d[0] - 20, py + 480 * d[1] - 10, R))):
+            layer = drawn(shot, cue)
+            seen = layer[:, :, 3] > 0
+            colours = layer[seen].astype(int)
+            # Premultiplied BGRA: no stroke is a grey (all three channels alike).
+            spread = colours[:, :3].max(axis=1) - colours[:, :3].min(axis=1)
+            self.assertGreater(float(np.median(spread)), 10, shot.kind)
+            self.assertGreater(abs(int(np.median(colours[:, 2])) - int(np.median(colours[:, 1]))), 5, shot.kind)
+            for point in shot.ball_path:
+                self.assertGreater(near(layer, point, 4), 0, (shot.kind, point))
+        kick_layer = drawn(kick, (250.0, 300.0, R))
+        bx, by = kick.cue_path[1]
+        ring = sum(near(kick_layer, (bx + R * math.cos(a), by + R * math.sin(a)), 2) > 0
+                   for a in np.linspace(0, 2 * math.pi, 16, endpoint=False))
+        self.assertGreaterEqual(ring, 8)   # a ring at the cushion
+        self.assertGreater(near(drawn(combo, (px + 480 * d[0] - 20, py + 480 * d[1] - 10, R)),
+                                combo.first_path[1], 3), 0)
+        self.assertEqual(RECOMMEND_COLOUR, main.GUIDE_COLOURS["purple"])
 
     def test_a_lined_up_shot_is_drawn_green(self):
         scene = fake_game.random_scene(2, "pot")
