@@ -2462,6 +2462,12 @@ def _select_target_on_ray(roi, table, balls, cue, direction, ball_r):
 # The cushion nose (playing edge) sits this fraction of the corner-pocket span
 # inside each corner-pocket centre. Measured on both bundled Miniclip frames.
 POCKET_TO_CUSHION = .0095
+# A ball centre this many radii or nearer a pocket's centre lies in its mouth,
+# where the cushion is cut away: a ball there may lie past the rail line.
+JAW_REACH = 3.2
+# Share of such a ball's rim that must show a colour edge (Lab, lightness
+# halved, 20 or more across 6 px) to count past the rail line.
+MOUTH_EDGE_SHARE = .45
 # Pocket mouths are near-black; dark UI panels and navy side panels sit at
 # brightness 32-60 and must not merge into the pocket blobs.
 POCKET_DARKNESS = 45
@@ -3161,6 +3167,29 @@ def _rim_scores(distance: np.ndarray, centres: np.ndarray, radius: float) -> np.
                        borderMode=cv2.BORDER_REPLICATE)
     n = len(_RIM_ANGLES)
     return (values[:, :n] - values[:, n:]).mean(axis=1)
+
+
+def ring_edge_share(image: np.ndarray, cx: float, cy: float, r: float, step: float = 3.0,
+                    threshold: float = 20.0) -> float:
+    """Share of a circle's rim where the colour (Lab, lightness halved)
+    changes by ``threshold`` or more from ``step`` px inside to ``step`` px
+    outside: a whole ball shows an edge nearly all round, a circle fitted on
+    a line crossing it only where the line does."""
+    reach = int(np.ceil(r + step)) + 2
+    h, w = image.shape[:2]
+    x0, y0 = max(0, int(cx) - reach), max(0, int(cy) - reach)
+    patch = image[y0:min(h, int(cy) + reach + 1), x0:min(w, int(cx) + reach + 1)]
+    lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).astype(np.float32)
+    cos, sin = np.cos(_RIM_ANGLES), np.sin(_RIM_ANGLES)
+
+    def ring(radius):
+        xs = (cx - x0 + radius * cos).astype(np.float32)[None]
+        ys = (cy - y0 + radius * sin).astype(np.float32)[None]
+        return np.stack([cv2.remap(lab[:, :, k], xs, ys, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[0]
+                         for k in range(3)], axis=1)
+
+    change = np.linalg.norm((ring(r - step) - ring(r + step)) * np.array([.5, 1, 1], np.float32), axis=1)
+    return float(np.mean(change >= threshold))
 
 
 def rim_open_fraction(distance: np.ndarray, cx: float, cy: float, r: float) -> float:
@@ -4911,10 +4940,20 @@ def find_balls(roi: np.ndarray, gray: np.ndarray, min_r: int, max_r: int, shared
         # (Not a ball the network is sure of: it marks whole balls only, and
         # its centres on real frames sit 1-2 px high: a cue ball against the
         # top cushion was put 11 px from it, radius 15, and dropped.)
+        # Between a pocket's jaws the cushion is cut away and a ball can lie
+        # past the rail line (the real cue ball in a corner's mouth, 11 px
+        # inside the line with radius 22, 2.5 radii from the pocket centre,
+        # was dropped and the game's ghost ring taken for it). There a
+        # circle stays when it shows a colour edge round most of its rim
+        # (`ring_edge_share`): circles on the game's line or the stick
+        # crossing a mouth showed 0.40-0.53; real balls 0.18-1.0, the low
+        # ones half hidden by a neighbour or the pocket (2 of 30 lost).
+        nearest_pocket = min((cx - px) ** 2 + (cy - py) ** 2 for px, py in pockets_local)
         if min(cx, cy, tw - cx, th - cy) < r * .75 and (cx, cy) not in from_net:
-            continue
+            if nearest_pocket >= (r * JAW_REACH) ** 2 or ring_edge_share(roi, cx, cy, r) < MOUTH_EDGE_SHARE:
+                continue
         # A ball sitting in the jaws of a pocket is about to drop.
-        if min((cx - px) ** 2 + (cy - py) ** 2 for px, py in pockets_local) < (r * 1.6) ** 2:
+        if nearest_pocket < (r * 1.6) ** 2:
             continue
         extent = int(np.ceil(r * 1.8))
         x0, x1 = max(0, cx - extent), min(tw, cx + extent + 1)
