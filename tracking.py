@@ -22,7 +22,8 @@ import time
 import cv2
 import numpy as np
 
-from detector import Detection, detect, find_power_slider, predict_shot, read_power_slider
+from detector import (GLOVE_TABLE_RADIUS, Detection, detect, find_glove, find_power_slider, predict_shot,
+                      read_power_slider)
 
 
 class ShotTracker:
@@ -60,6 +61,14 @@ class ShotTracker:
     # smaller than HOLD_AREA_SHARE of it.
     HOLD_SLACK = .02
     HOLD_AREA_SHARE = .8
+    # The game's ball-in-hand glove coming or going over a cue ball that
+    # stays put (the other player's foul; the time running out) changes too
+    # little inside the ball for the per-ball check: it is looked for within
+    # GLOVE_LOOK radii of the cue ball on every tracked frame (``find_glove``,
+    # ~1 ms), and a full detection runs when that differs from what it was at
+    # the last full one (not from the full detection's own answer: were the
+    # two to disagree for good, every frame would be a full detection).
+    GLOVE_LOOK = 4.5
 
     def __init__(self, full_detect=detect):
         self.full_detect = full_detect
@@ -79,6 +88,7 @@ class ShotTracker:
         self.pocket_table: tuple[int, int, int, int] | None = None
         self.pocket_table_at = 0.0
         self.pocket_shape: tuple | None = None
+        self.glove_seen = False
 
     def detect(self, frame: np.ndarray, now: float | None = None) -> Detection:
         now = time.monotonic() if now is None else now
@@ -99,9 +109,21 @@ class ShotTracker:
         self.hinted_reads = 0
         if detection.table is not None and detection.cue is not None and detection.balls:
             self.reference, self.base, self.detected_at = frame.copy(), detection, now
+            self.glove_seen = self._glove_near(frame)
         else:
             self.reference = self.base = None
         return detection
+
+    def _glove_near(self, frame: np.ndarray) -> bool:
+        """Is the ball-in-hand glove seen round the last full detection's cue
+        ball (see ``GLOVE_LOOK``)?"""
+        x, y, w, h = self.base.table
+        radius = min(w, h) * GLOVE_TABLE_RADIUS
+        reach = int(round(self.GLOVE_LOOK * radius))
+        cx, cy = int(self.base.cue[0]), int(self.base.cue[1])
+        x0, y0 = max(x, cx - reach), max(y, cy - reach)
+        x1, y1 = min(x + w, cx + reach + 1), min(y + h, cy + reach + 1)
+        return x1 > x0 and y1 > y0 and find_glove(frame[y0:y1, x0:x1], radius) is not None
 
     def _hold_table(self, frame: np.ndarray, detection: Detection, now: float) -> Detection:
         """``detection``, or the frame detected again on the table last found
@@ -129,7 +151,8 @@ class ShotTracker:
             return False
         if now - self.detected_at > self.REFRESH_SECONDS:
             return False
-        return all(self._ball_still(frame, ball) for ball in self.base.balls)
+        return (all(self._ball_still(frame, ball) for ball in self.base.balls)
+                and self._glove_near(frame) == self.glove_seen)
 
     def _ball_still(self, frame: np.ndarray, ball) -> bool:
         x, y, r = int(ball[0]), int(ball[1]), float(ball[2])
@@ -184,8 +207,10 @@ class ShotTracker:
                          knock_paths=shot["knock"], deflect_paths=shot["deflect"],
                          chain_paths=shot["chain"],
                          power_slider=base.power_slider, eight=base.eight, ball_looks=base.ball_looks,
+                         in_hand=base.in_hand,
                          power_percent=read_power_slider(frame, base.power_slider),
-                         note=f"{shot['note']} · {len(base.balls)} ball candidates")
+                         note=f"{shot['note']} · {len(base.balls)} ball candidates"
+                              + (" · ball in hand" if base.in_hand is not None else ""))
 
 
 def change_thumbnail(frame: np.ndarray) -> np.ndarray:
