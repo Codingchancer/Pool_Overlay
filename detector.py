@@ -1214,6 +1214,46 @@ def _wider_than_stick(distance, cx: float, cy: float, ux: float, uy: float, radi
     return hits == 2
 
 
+# The stick's rings in a row: with ball in hand the game draws the stick
+# where the glove holds the cue ball, up to ~2 degrees off the aim's axis
+# (snapshot 133649: 8 rings at 33.2-34.9 degrees, the aim's axis 31.7, so
+# 11-40 px beside it at 390-750 px and none dropped). STICK_ROW_MIN or more
+# circles behind the cue ball that are not ball-sized (below STICK_BALL_SIZE
+# or above STICK_BESIDE_RING_MAX of a ball), whose directions from the cue
+# ball lie within STICK_ROW_SPREAD_DEG of their median, that median within
+# STICK_ROW_DEG of the aim's axis, are the stick.
+STICK_ROW_MIN = 3
+STICK_ROW_DEG = 5.0
+STICK_ROW_SPREAD_DEG = 1.5
+
+
+def stick_ring_row(balls, cue, aim, typical_r: float, min_behind: float = 1.35, confirmed=None) -> set:
+    """Centres (x, y) of the circles that form a row of the stick's rings
+    behind the cue ball (see STICK_ROW_MIN); an empty set when there is none."""
+    cx, cy, cr = cue
+    ux, uy = aim
+    back = np.degrees(np.arctan2(-uy, -ux))
+    candidates = []
+    for bx, by, br, kind in balls:
+        if kind == "cue" or (bx, by) == (cx, cy) or (confirmed and (bx, by) in confirmed):
+            continue
+        if typical_r * STICK_BALL_SIZE <= br <= typical_r * STICK_BESIDE_RING_MAX:
+            continue
+        dx, dy = bx - cx, by - cy
+        if -(dx * ux + dy * uy) <= cr * min_behind:
+            continue
+        off = (np.degrees(np.arctan2(dy, dx)) - back + 180) % 360 - 180
+        if abs(off) <= STICK_ROW_DEG + STICK_ROW_SPREAD_DEG:
+            candidates.append((off, (bx, by)))
+    if len(candidates) < STICK_ROW_MIN:
+        return set()
+    middle = float(np.median([off for off, _ in candidates]))
+    if abs(middle) > STICK_ROW_DEG:
+        return set()
+    row = {centre for off, centre in candidates if abs(off - middle) <= STICK_ROW_SPREAD_DEG}
+    return row if len(row) >= STICK_ROW_MIN else set()
+
+
 def separate_cue_stick_detections(
     balls: list[tuple[int, int, int, str]],
     cue: tuple[int, int, int],
@@ -1254,12 +1294,19 @@ def separate_cue_stick_detections(
     """
     cx, cy, cr = cue
     ux, uy = aim
-    typical_r = float(np.median([b[2] for b in balls])) if balls else float(cr)
+    typical_r = ball_size(balls) if balls else float(cr)
+    row = stick_ring_row(balls, cue, aim, typical_r, min_behind, confirmed)
     kept = []
     dropped = []
     for bx, by, br, kind in balls:
         if kind == "cue" or (bx, by, br) == (cx, cy, cr) or (confirmed and (bx, by) in confirmed):
             kept.append((bx, by, br, kind))
+            continue
+        if (bx, by) in row and not _wider_than_stick(distance, bx - offset[0], by - offset[1], ux, uy, typical_r):
+            # One of a row of the stick's rings lying off the aim's axis
+            # (``stick_ring_row``); a ball under the stick shows non-cloth
+            # on both sides of it and is judged below.
+            dropped.append((bx, by, br, kind))
             continue
         dx, dy = bx - cx, by - cy
         behind = -(dx * ux + dy * uy)
@@ -2041,7 +2088,7 @@ def predict_shot(roi: np.ndarray, table: tuple[int, int, int, int],
     shot = _predict_paths(roi, table, balls, cue, hint, info, frame)
     pull = None
     if shot.get("aim_dir") is not None:
-        ball_r = float(np.median([br for _, _, br, _ in balls])) if balls else float(cue[2])
+        ball_r = ball_size(balls) if balls else float(cue[2])
         pull = stick_pull(roi, (cue[0] - table[0], cue[1] - table[1]), shot["aim_dir"], ball_r)
     # Only a ring found on the ray is a hint (not one placed from the object
     # line on top of the cue ball).
@@ -2222,7 +2269,7 @@ def _predict_paths(roi: np.ndarray, table: tuple[int, int, int, int],
     cx, cy, cr = cue
     # All balls share one size; use the robust median rather than each circle's
     # slightly noisy Hough radius.
-    ball_r = float(np.median([br for _, _, br, _ in balls])) if balls else float(cr)
+    ball_r = ball_size(balls) if balls else float(cr)
     roi_hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     view = ring_view(frame, table, ball_r, roi)
     windows = None
@@ -3440,6 +3487,53 @@ def ring_edge_share(image: np.ndarray, cx: float, cy: float, r: float, step: flo
     return float(np.mean(change >= threshold))
 
 
+def ball_size(balls) -> float:
+    """The balls' radius from their circles (x, y, r, ...): the median radius,
+    leaving out a row of circles smaller than a ball (BALL_SIZE_UPPER of the
+    75th percentile) when BALL_SIZE_ROW or more lie on one line (within
+    BALL_SIZE_ROW_ACROSS of the 75th percentile radius, each within
+    BALL_SIZE_ROW_GAP radii of the next): the stick's rings.
+    The real ornate stick showed 8 rings (15-17 px) beside 5 balls (22-23)
+    and the plain median, 17, sent the ghost search and the stick filter
+    astray (snapshot 133649). (Without the row test, taking the larger
+    circles' median whenever the median lay below them changed 11 of 580
+    real frames by 3-6 px, mostly wrong.)"""
+    balls = list(balls)
+    if not balls:
+        return 0.0
+    radii = np.array([float(b[2]) for b in balls])
+    middle = float(np.median(radii))
+    top = float(np.percentile(radii, 75))
+    small = [i for i, r in enumerate(radii) if r < top * BALL_SIZE_UPPER]
+    if middle >= top * BALL_SIZE_UPPER or len(small) < BALL_SIZE_ROW:
+        return middle
+    xy = np.array([(float(balls[i][0]), float(balls[i][1])) for i in small])
+    best: list[int] = []
+    for a in range(len(small)):
+        for b in range(a + 1, len(small)):
+            d = xy[b] - xy[a]
+            n = float(np.hypot(*d))
+            if n < 1e-6:
+                continue
+            across = np.abs((xy[:, 0] - xy[a, 0]) * d[1] - (xy[:, 1] - xy[a, 1]) * d[0]) / n
+            near = np.flatnonzero(across <= top * BALL_SIZE_ROW_ACROSS)
+            # The longest run along the line with no gap over BALL_SIZE_ROW_GAP
+            # radii: the stick's rings follow each other closely.
+            along = (xy[near, 0] - xy[a, 0]) * d[0] / n + (xy[near, 1] - xy[a, 1]) * d[1] / n
+            order = near[np.argsort(along)]
+            gaps = np.diff(np.sort(along))
+            start = 0
+            for k in range(len(order)):
+                if k and gaps[k - 1] > top * BALL_SIZE_ROW_GAP:
+                    start = k
+                if k + 1 - start > len(best):
+                    best = [small[i] for i in order[start:k + 1]]
+    if len(best) < BALL_SIZE_ROW:
+        return middle
+    rest = np.delete(radii, best)
+    return float(np.median(rest)) if len(rest) >= 2 else middle
+
+
 def rim_open_fraction(distance: np.ndarray, cx: float, cy: float, r: float) -> float:
     """Share of the rim where a ball clearly meets cloth (inside differs, outside is cloth).
 
@@ -3926,7 +4020,7 @@ class _WhiteCloth:
         if float(np.hypot(np.median(sample[:, 1]) - 128, np.median(sample[:, 2]) - 128)) >= WHITE_CLOTH_CHROMA:
             return None
         local = [(bx - offset[0], by - offset[1], br, kind) for bx, by, br, kind in balls]
-        radius = float(np.median([b[2] for b in local]))
+        radius = ball_size(local)
         sdir = shadow_direction(lightness, cloth, local, radius)
         return None if sdir is None else cls(lab, lightness, cloth, local, radius, sdir)
 
@@ -4142,7 +4236,7 @@ def pale_cloth_cue_centre(roi: np.ndarray, cue_xy: tuple[float, float], balls,
     lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB)
     lightness = lab[:, :, 0].astype(np.float32)
     local = [(bx - offset[0], by - offset[1], br, kind) for bx, by, br, kind in balls]
-    radius = float(np.median([b[2] for b in local]))
+    radius = ball_size(local)
     sdir = shadow_direction(lightness, local_lightness(lightness), local, radius)
     if sdir is None:
         return None
@@ -4267,7 +4361,7 @@ def merge_duplicate_balls(balls, confirmed: set) -> list:
     rim score belonged to the wrong circle)."""
     if not confirmed:
         return balls
-    radius = float(np.median([b[2] for b in balls])) if balls else 0.0
+    radius = ball_size(balls) if balls else 0.0
     out = []
     for bx, by, br, kind in balls:
         if (kind != "cue" and (bx, by) not in confirmed
@@ -4324,7 +4418,7 @@ def stripe_centres(roi: np.ndarray, balls, offset: tuple[int, int], cue_xy, stic
     move = felt[0] >= LIGHT_CLOTH_L and np.hypot(felt[1] - 128, felt[2] - 128) < PALE_CLOTH_CHROMA
     colour = cv2.GaussianBlur(np.hypot(lab[:, :, 1] - felt[1], lab[:, :, 2] - felt[2]), (0, 0), .7)
     light = cv2.GaussianBlur(lab[:, :, 0], (0, 0), .7)
-    radius = float(np.median([b[2] for b in balls]))
+    radius = ball_size(balls)
     local = [(bx - offset[0], by - offset[1]) for bx, by, _, _ in balls]
     blocking = local + ([(ghost[0] - offset[0], ghost[1] - offset[1])] if ghost is not None else [])
     out = []
@@ -4475,7 +4569,7 @@ def drop_second_circles(balls, distance: np.ndarray | None, offset: tuple[int, i
     others = [b for b in balls if b[3] != "cue"]
     if distance is None or len(others) < 2:
         return balls
-    radius = float(np.median([b[2] for b in balls]))
+    radius = ball_size(balls)
     centres = np.array([(b[0] - offset[0], b[1] - offset[1]) for b in others], np.float64)
     scores = _rim_scores(distance, centres, radius)
     kept: list = []
@@ -4692,6 +4786,14 @@ def rack_gaps(points, radius: float, width: float, height: float, pockets) -> li
 # from the typical one has grown onto the ball's drop shadow (or shrunk
 # against a neighbour); its centre is fitted again at the typical radius.
 BALL_SIZE_SPREAD = .06
+# ``ball_size``: circles below this share of the 75th percentile radius are
+# smaller than a ball; BALL_SIZE_ROW or more of them within
+# BALL_SIZE_ROW_ACROSS (of that radius) of one line, each within BALL_SIZE_ROW_GAP
+# radii of the next, are the stick's rings and get no vote on the balls' size.
+BALL_SIZE_UPPER = .85
+BALL_SIZE_ROW = 4
+BALL_SIZE_ROW_ACROSS = .35
+BALL_SIZE_ROW_GAP = 4.0
 
 
 def has_number_badge(patch_hsv: np.ndarray, xx, yy, cx: float, cy: float, r: float,
@@ -5467,7 +5569,7 @@ def uniform_ball_size(balls):
     """All pool balls are one size: report every ball at the median radius."""
     if not balls:
         return balls
-    typical = int(round(float(np.median([b[2] for b in balls]))))
+    typical = int(round(ball_size(balls)))
     return [(x, y, typical, kind) for x, y, _, kind in balls]
 
 
@@ -5738,7 +5840,7 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
     if shared.get("cloth_like") and balls:
         # On a white cloth the cue ball can look like cloth to circle
         # finding: look at what it rejected again.
-        typical = int(round(float(np.median([b[2] for b in balls]))))
+        typical = int(round(ball_size(balls)))
         roi_hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
         smooth = cv2.GaussianBlur(shared["distance"], (0, 0), 1.0)
         for fx, fy in white_cloth_missed_balls(roi, balls, (x, y), shared["cloth_like"]):
@@ -5773,7 +5875,7 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
         # frames before).
         lab_roi = None
         striped = set()
-        typical_r = float(np.median([b[2] for b in balls]))
+        typical_r = ball_size(balls)
         for c in cue_candidates:
             if c[5] >= .52:
                 if lab_roi is None:
@@ -5821,7 +5923,7 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
         roi_hsv = None
         if ray_candidates:
             local_all = [(bx - x, by - y, br, kind) for bx, by, br, kind in balls]
-            radius = float(np.median([b[2] for b in balls]))
+            radius = ball_size(balls)
             ghost_mask = white_guide_mask(roi, local_all, ball_scale=.9)
             guide = white_guide_mask(roi, local_all, ridges=True)
             verified = []
@@ -5857,7 +5959,7 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
             if (cue is not None and whitest is not cue and whitest[5] >= .75
                     and whitest[5] >= cue[5] + .15 and (colourless or whitest[3] <= cue[3] - 10)):
                 cue = whitest
-        radius = float(np.median([b[2] for b in balls]))
+        radius = ball_size(balls)
         seen = far_ghost.get(id(cue)) if cue is not None else None
         # A ghost at the end of a ray counts once it passes the strict ring
         # test (a few ms around it): the game's object line from a struck
@@ -5970,7 +6072,7 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
                 # lines now and then 3-10 degrees off: real balls beside the
                 # stick were dropped).
                 exact = None if ray_to_ghost else stick_axis(stick_lines, (cue_position[0] - x, cue_position[1] - y),
-                                                             float(np.median([b[2] for b in balls])), stick_aim)
+                                                             ball_size(balls), stick_aim)
                 if exact is not None:
                     aim_for_stick = exact
                 # Read from the stick alone the side can be wrong; a struck
@@ -6016,7 +6118,7 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
             ghost_now = shot.get("ghost")
             on_cue = (ghost_now is not None and balls
                       and np.hypot(ghost_now[0] - cue[0], ghost_now[1] - cue[1]) <= cue[2] * RING_OVERLAP)
-            axis = (stick_axis(stick_lines, (cue[0] - x, cue[1] - y), float(np.median([b[2] for b in balls])), aim_now)
+            axis = (stick_axis(stick_lines, (cue[0] - x, cue[1] - y), ball_size(balls), aim_now)
                     if on_cue else None)
             turn = None if aim_now is None or aim_before is None else aim_now[0] * aim_before[0] + aim_now[1] * aim_before[1]
             fresh = axis is not None or aim_before is None or (turn is not None and turn < .985)
@@ -6058,7 +6160,7 @@ def _detect_on_table(frame: np.ndarray, table: tuple[int, int, int, int] | None)
         balls, shot = drop_ring_ball(balls, shot)
         ring_on_cue = None
         if balls:
-            radius = float(np.median([b[2] for b in balls]))
+            radius = ball_size(balls)
             if ghost_ring is not None and np.hypot(cue[0] - ghost_ring[0], cue[1] - ghost_ring[1]) <= radius * RING_OVERLAP:
                 # The ring found on the table lies on the cue ball. Only a
                 # "cue ball" fitted on the ring itself is fitted again: one
