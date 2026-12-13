@@ -77,6 +77,7 @@ def describe(detection, hud=None, **extra) -> dict:
             "cue": detection.cue,
             "balls": detection.balls,
             "eight": getattr(detection, "eight", None),
+            "in_hand": getattr(detection, "in_hand", None),
             "aim_found": bool(detection.aim_segments),
             "ghost": detection.ghost,
             "target": detection.target,
@@ -85,7 +86,7 @@ def describe(detection, hud=None, **extra) -> dict:
             "recommendations": [
                 {"ball": r.ball, "pocket": getattr(r, "pocket_index", None),
                  "kind": getattr(r, "kind", None), "first": getattr(r, "first", None),
-                 "cushion": getattr(r, "cushion", None),
+                 "cushion": getattr(r, "cushion", None), "place": getattr(r, "place", None),
                  "chance": getattr(r, "chance", None), "cut_deg": getattr(r, "cut_deg", None),
                  "lined_up": getattr(r, "lined_up", None)}
                 for r in (detection.recommendations or [])],

@@ -76,6 +76,9 @@ class Scene:
     # real game puts it in a pocket's mouth, past the cushion line, when the
     # cue ball lies beside the pocket aimed into it (no struck ball then).
     ghost_at: tuple[float, float] | None = None
+    # Ball in hand: a white glove holding the cue ball (``draw_glove``), as
+    # the real game draws one after a foul and at the break.
+    glove: bool = False
 
 
 @dataclass
@@ -796,6 +799,8 @@ def render(scene: Scene) -> tuple[np.ndarray, Truth]:
         for p0, p1 in lines:
             stroke_line(canvas, p0, p1, stroke, (250, 250, 250))
         stroke_ring(canvas, gx, gy, ring_r, stroke, (250, 250, 250))
+    if scene.glove:
+        draw_glove(canvas, cx, cy, r)
     frame = np.clip(np.rint(canvas), 0, 255).astype(np.uint8)
     if scene.blur > 0:
         frame = cv2.GaussianBlur(frame, (0, 0), scene.blur)
@@ -804,6 +809,38 @@ def render(scene: Scene) -> tuple[np.ndarray, Truth]:
         ok, data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, scene.jpeg_quality])
         frame = cv2.imdecode(data, cv2.IMREAD_COLOR)
     return frame, truth
+
+
+def draw_glove(canvas: np.ndarray, cx: float, cy: float, r: float) -> None:
+    """A white cartoon glove holding the ball at (cx, cy), the same way up as
+    the real game's: the ball's left part shows, the palm covers its right
+    half and the cuff runs down to the right, with grey outlines and finger
+    lines and a little shading (drawn on its own terms: a palm ellipse and a
+    cuff, not the detector's outline). As on the real screenshots it lies
+    over the stick and the game's lines (they show only past it) and is one
+    white piece with the ball: no outline where the palm meets the ball."""
+    h, w = canvas.shape[:2]
+    s = 4   # sub-pixel drawing
+    hand = np.zeros((h, w), np.uint8)
+
+    def pt(dx, dy):
+        return int(round((cx + dx * r) * s)), int(round((cy + dy * r) * s))
+
+    cv2.ellipse(hand, pt(.5, .05), (int(1.02 * r * s), int(.86 * r * s)), 28, 0, 360, 255, -1, cv2.LINE_AA, 2)
+    cuff = cv2.boxPoints(((((cx + 1.5 * r) * s), ((cy + .85 * r) * s)), (1.1 * r * s, .86 * r * s), 35))
+    cv2.fillPoly(hand, [np.round(cuff).astype(np.int32)], 255, cv2.LINE_AA, 2)
+    # The ball's left part shows.
+    yy, xx = np.mgrid[:h, :w]
+    hand[((xx - cx) ** 2 + (yy - cy) ** 2 <= (r * .98) ** 2) & (xx < cx - .12 * r)] = 0
+    share = hand.astype(np.float32)[..., None] / 255
+    # Lit upper left, a little darker down towards the cuff.
+    shade = np.clip(1 - .1 * ((xx - cx) / r + (yy - cy) / r) / 3, .86, 1.0)[..., None]
+    canvas[:] = canvas * (1 - share) + share * (np.array([246.0, 246.0, 244.0]) * shade)
+    edge = cv2.morphologyEx((hand > 127).astype(np.uint8), cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    edge[(xx - cx) ** 2 + (yy - cy) ** 2 <= (r * .98 - 1.5) ** 2] = 0
+    canvas[edge > 0] = canvas[edge > 0] * .35 + np.array([80.0, 80.0, 84.0]) * .65
+    for (x0, y0), (x1, y1) in (((.12, -.66), (.45, -.05)), ((.4, -.6), (.72, 0.0)), ((.68, -.45), (.95, .05))):
+        stroke_line(canvas, (cx + x0 * r, cy + y0 * r), (cx + x1 * r, cy + y1 * r), max(1.0, r * .07), (185, 185, 190))
 
 
 def _mirror_effects(frame: np.ndarray, scene: Scene) -> np.ndarray:

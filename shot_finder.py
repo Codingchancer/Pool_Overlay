@@ -131,6 +131,34 @@ STRAIGHT_IS_ENOUGH = .8
 # Cushions: 0 left, 1 top, 2 right, 3 bottom; the pockets on each (in the
 # order of ``pocket_holes``), which no ball is banked into off it.
 POCKETS_ON = ({0, 3}, {0, 1, 2}, {2, 5}, {3, 4, 5})
+# Ball in hand (``find_placements``: after a foul the cue ball may be put
+# anywhere on the table): behind where the cue ball must touch the first
+# ball, it is tried at these distances (ball radii from that spot) and cuts
+# (degrees, either way), and each spot's shot is measured as any other
+# (``_measure``). Spots straight behind get the follow scratch (the cue ball
+# sent straight on follows the ball in) and short ones the reading error
+# (``_aim_spread``: a ball read off turns a short aim the most), so the best
+# lie ~6-9 radii back at a slight cut; whole layouts are in
+# ``shot_finder_check.py --in-hand``.
+PLACE_RADII = (8.0, 5.0, 12.0)
+PLACE_CUTS_DEG = (15.0, -15.0, 25.0, -25.0, 6.0, -6.0, 40.0, -40.0)
+# A spot keeps this much room (radii) between the cue ball and every ball and
+# cushion line, and stays off the pockets.
+PLACE_ROOM_RADII = .3
+# Ways a ball goes in are tried in order of how far its direction may turn
+# and still drop; one is skipped when even its best spot could not reach
+# the shots kept (``_placement_scale``, with this much to spare).
+PLACE_BOUND_SPARE = 1.5
+# A combination's first ball frozen to the potted one is tried pushed these
+# ways (degrees from the line of centres).
+FROZEN_PUSH_DEG = (0.0, 30.0, -30.0, 55.0, -55.0)
+# The game shows the glove at the break too, where the cue ball goes behind
+# the head string and the shot is the break: no spots while the balls are
+# racked (``racked``: RACK_BALLS or more within RACK_RADII of their median
+# place, a full rack's within 4.6; on the real breaks the detector found 9
+# to 15 of the rack, and false balls elsewhere, up to 4).
+RACK_BALLS = 8
+RACK_RADII = 5.5
 
 
 @dataclass(frozen=True)
@@ -151,7 +179,8 @@ class Recommendation:
     ``cue_path`` the cue ball's to the ghost (by its cushion in a kick),
     ``ball_path`` the potted ball's to the pocket (by its cushion in a bank),
     ``first_path`` a combination's first ball's to where it touches the
-    potted one."""
+    potted one. ``place``: with ball in hand, where to put the cue ball (its
+    centre; ``cue_path`` starts there), else None."""
     ball: tuple[float, float, float]
     pocket: tuple[float, float]
     pocket_index: int
@@ -169,6 +198,7 @@ class Recommendation:
     ball_path: tuple = ()
     first_path: tuple = ()
     aim_chance: float | None = None
+    place: tuple[float, float] | None = None
 
     @property
     def window_deg(self) -> float:
@@ -652,6 +682,19 @@ def _measure(shot: _Shot, aim: float, floor: float = 0.0) -> Recommendation | No
         below = _reach(lambda d: shot.play(middle, turn=-d) is not None)
         above = _reach(lambda d: shot.play(middle, turn=d) is not None)
         chance *= .5 * (math.erf(below / (spread * root2)) + math.erf(above / (spread * root2)))
+    if play.first_path and _length(play.first_path) < 1e-6:
+        # A combination frozen together: the potted ball goes along the line
+        # of centres whatever the aim, as the two balls are read
+        # (POSITION_SPREAD_RADII each, sideways over their 2 radii apart).
+        spread = math.degrees(math.sqrt(2) * POSITION_SPREAD_RADII / 2)
+        start = play.ball_path[0]
+        way = _unit(start[0] - play.first_path[0][0], start[1] - play.first_path[0][1])
+
+        def drops(turn: float) -> bool:
+            return ball_drops(start, _turned(*way, turn), shot.pocket_index, shot.table, shot.radius, shot.others)
+
+        below, above = _reach(lambda d: drops(-d)), _reach(lambda d: drops(d))
+        chance *= .5 * (math.erf(below / (spread * root2)) + math.erf(above / (spread * root2)))
     # Stun: the cue ball leaves along the tangent; nearly full hits follow on
     # along the aim too.
     r = shot.radius
@@ -745,6 +788,196 @@ def find_shots(table, cue, balls, targets=None, radius: float | None = None,
     return [rec for rec in ranked if rec.chance >= MIN_CHANCE][:show] or ranked[:1]
 
 
+def _spot_free(point, table, balls, radius: float) -> bool:
+    """Can the cue ball be put with its centre at ``point``: inside the
+    cushion lines and clear of every ball, with ``PLACE_ROOM_RADII`` to spare?"""
+    left, top, width, height = table
+    room = PLACE_ROOM_RADII * radius
+    x, y = point
+    if not (left + radius + room <= x <= left + width - radius - room
+            and top + radius + room <= y <= top + height - radius - room):
+        return False
+    return all(math.hypot(x - b[0], y - b[1]) >= radius + b[2] + room for b in balls)
+
+
+def _bank_ways(shot: _Shot, hole: float) -> list[tuple[float, float]]:
+    """Directions ``shot``'s ball can be sent off its cushion that drop (the
+    ball alone, before any cue ball: ``_start_aims`` for a bank, without the
+    cuts)."""
+    x, y = shot.balls[shot.target][:2]
+    mirrored = _mirror(*shot.pocket, shot.cushion, shot.bounds)
+    ways = []
+    for ux, uy in _across((x, y), mirrored, hole):
+        hit = shot._bounce(x, y, ux, uy, 0.0)
+        if hit is None or _first_contact(x, y, ux, uy, hit[0], shot.radius, shot.others) is not None:
+            continue
+        if ball_drops(hit[1], hit[2], shot.pocket_index, shot.table, shot.radius, shot.others):
+            ways.append((ux, uy))
+    return ways
+
+
+def _way_spread(ways, hole: float, reach: float) -> float:
+    """How far (degrees) a ball's direction may roughly turn from the middle
+    of ``ways`` (directions across a pocket's opening that drop, ``ACROSS``
+    apart, ``reach`` from the ball to the pocket or its mirror image) and
+    still drop: half their spread and one step."""
+    mx, my = _unit(sum(u[0] for u in ways), sum(u[1] for u in ways))
+    widest = max(_angle(mx, my, *u) for u in ways)
+    step = math.degrees(math.atan2((ACROSS[1] - ACROSS[0]) * hole, max(reach, 1e-6)))
+    return widest + step
+
+
+def _placement_scale() -> float:
+    """The most a spot's chance can draw from each degree its ball may turn:
+    erf of the turn times this, over the cue ball's way to the touching spot
+    (straight on, any distance: the window there is the turn times 2/(d + 2),
+    d the way in radii, against ``_aim_spread``). A bank's rebound and a
+    combination's second ball only take from it."""
+    position = math.degrees(POSITION_SPREAD_RADII)
+    best = 0.0
+    for d in np.linspace(.5, 60.0, 600):
+        best = max(best, 2 / (d + 2) / math.sqrt(AIM_SPREAD_DEG ** 2 + position ** 2 * 2 / d ** 2))
+    return best / math.sqrt(2)
+
+
+_PLACEMENT_SCALE = _placement_scale()
+
+
+def racked(balls, radius: float) -> bool:
+    """Are the object balls ``balls`` (x, y, ...) still racked for the break
+    (see ``RACK_RADII``)? Balls found elsewhere do not matter."""
+    if len(balls) < RACK_BALLS:
+        return False
+    packed = balls
+    for _ in range(2):   # the median of all, then of those round it
+        mx, my = float(np.median([b[0] for b in packed])), float(np.median([b[1] for b in packed]))
+        packed = [b for b in balls if math.hypot(b[0] - mx, b[1] - my) <= RACK_RADII * radius]
+        if len(packed) < RACK_BALLS:
+            return False
+    return True
+
+
+def find_placements(table, balls, targets=None, radius: float | None = None,
+                    show: int = SHOW, kinds=("straight", "bank", "combo")) -> list[Recommendation]:
+    """Ball in hand: where to put the cue ball for the best pots.
+
+    ``balls``: every ball on the table but the cue ball, (x, y, r[, ...]);
+    ``targets`` as in ``find_shots``. Each way a ball can go in (straight;
+    a ball that goes in straight from nowhere also off one cushion, or
+    knocked in by another ball the player may hit) is tried behind where the
+    cue ball must touch the first ball, at ``PLACE_RADII`` and
+    ``PLACE_CUTS_DEG``, on spots the cue ball may take (``_spot_free``), and
+    each spot's shot is measured as in ``find_shots``. Ways are tried in
+    order of how far the ball may turn (``_way_spread``) until none could
+    beat the shots kept (``_placement_scale``). The best spot per ball and
+    pocket, ranked by chance, at most ``show``, with the same MIN_CHANCE
+    rule; each recommendation's ``place`` is its spot."""
+    if table is None or not balls:
+        return []
+    plain = [(float(b[0]), float(b[1]), float(b[2])) for b in balls]
+    r = float(np.median([b[2] for b in plain])) if radius is None else float(radius)
+    targets = list(range(len(plain))) if targets is None else [int(t) for t in targets]
+    holes = pocket_holes(table)
+    best: dict[tuple[int, int], Recommendation] = {}
+
+    def level() -> float:
+        """What a spot must beat to be among the shots kept."""
+        good = sorted((rec.chance for rec in best.values() if rec.chance >= MIN_CHANCE), reverse=True)
+        return good[show - 1] if len(good) >= show else 0.0
+
+    def place(kind, target, pocket_index, cushion, first, way):
+        """The best spot behind the first ball for sending it along ``way``."""
+        fx, fy = plain[first][:2]
+        gx, gy = fx - 2 * r * way[0], fy - 2 * r * way[1]
+        key = (target, pocket_index)
+        found = None
+        for distance in PLACE_RADII:
+            for cut in PLACE_CUTS_DEG:
+                vx, vy = _turned(way[0], way[1], cut)
+                spot = (gx - vx * distance * r, gy - vy * distance * r)
+                if not _spot_free(spot, table, plain, r):
+                    continue
+                shot = _Shot(table, spot, plain, target, pocket_index, r, kind, cushion,
+                             first if kind == "combo" else None)
+                aim = math.degrees(math.atan2(gy - spot[1], gx - spot[0]))
+                if not shot.pots(aim):
+                    continue
+                floor = max(level(), best[key].chance if key in best else 0.0,
+                            found.chance if found is not None else 0.0)
+                rec = _measure(shot, aim, floor)
+                if rec is not None and (found is None or rec.chance > found.chance):
+                    found = replace(rec, place=spot)
+        if found is not None and (key not in best or found.chance > best[key].chance):
+            best[key] = found
+
+    def run(plans):
+        for spread, kind, target, pocket_index, cushion, first, way in sorted(plans, key=lambda p: -p[0]):
+            if math.erf(spread * _PLACEMENT_SCALE * PLACE_BOUND_SPARE) <= level():
+                break
+            place(kind, target, pocket_index, cushion, first, way)
+
+    straight_ways = {}
+    for target in targets:
+        ball = plain[target][:2]
+        others = [b for i, b in enumerate(plain) if i != target]
+        for pocket_index, (px, py, hole) in enumerate(holes):
+            ways = [u for u in _across(ball, (px, py), hole) if ball_drops(ball, u, pocket_index, table, r, others)]
+            if ways:
+                straight_ways[target, pocket_index] = (ways, hole)
+    if "straight" in kinds:
+        run([(_way_spread(ways, hole, math.hypot(holes[p][0] - plain[t][0], holes[p][1] - plain[t][1])),
+              "straight", t, p, None, t, _unit(sum(u[0] for u in ways), sum(u[1] for u in ways)))
+             for (t, p), (ways, hole) in straight_ways.items()])
+    # A ball no spot pots straight: off a cushion, or knocked in.
+    stuck = [t for t in targets if not any(key[0] == t for key in best)]
+    plans = []
+    for target in stuck:
+        ball = plain[target][:2]
+        for pocket_index, (px, py, hole) in enumerate(holes):
+            if "bank" in kinds:
+                for cushion in range(4):
+                    if pocket_index in POCKETS_ON[cushion]:
+                        continue
+                    shot = _Shot(table, ball, plain, target, pocket_index, r, "bank", cushion)
+                    ways = _bank_ways(shot, hole)
+                    if ways:
+                        mirrored = _mirror(px, py, cushion, shot.bounds)
+                        plans.append((_way_spread(ways, hole, math.hypot(mirrored[0] - ball[0], mirrored[1] - ball[1])),
+                                      "bank", target, pocket_index, cushion, target,
+                                      _unit(sum(u[0] for u in ways), sum(u[1] for u in ways))))
+            if "combo" in kinds and (target, pocket_index) in straight_ways:
+                ways, hole = straight_ways[target, pocket_index]
+                ux, uy = _unit(sum(u[0] for u in ways), sum(u[1] for u in ways))
+                gx, gy = _ghost(ball, (ux, uy), r)
+                spread = _way_spread(ways, hole, math.hypot(px - ball[0], py - ball[1]))
+                for first in targets:
+                    fx, fy = plain[first][:2]
+                    leg = math.hypot(gx - fx, gy - fy)
+                    if first == target or leg > COMBO_REACH_RADII * r:
+                        continue
+                    if leg >= r:
+                        w = _unit(gx - fx, gy - fy)
+                        cut = _angle(*w, ux, uy)
+                        if cut > MAX_CUT_DEG:
+                            continue
+                        # The potted ball turns by the first ball's turn
+                        # times (leg + lever) / lever (as in
+                        # ``_aim_spread``): the first ball may turn that
+                        # much less.
+                        lever = 2 * r * math.cos(math.radians(cut))
+                        plans.append((spread * lever / (lever + leg), "combo", target, pocket_index, None, first, w))
+                        continue
+                    # A first ball already where it must touch the potted one
+                    # (frozen to it on the line in) sends it along the line
+                    # of centres whichever way it is pushed: pushed straight
+                    # along it, or at an angle where that way is blocked.
+                    for turn in FROZEN_PUSH_DEG:
+                        plans.append((spread, "combo", target, pocket_index, None, first, _turned(ux, uy, turn)))
+    run(plans)
+    ranked = sorted(best.values(), key=lambda rec: -rec.chance)
+    return [rec for rec in ranked if rec.chance >= MIN_CHANCE][:show] or ranked[:1]
+
+
 def _angle_off(a: float, b: float) -> float:
     return (a - b + 180.0) % 360.0 - 180.0
 
@@ -754,20 +987,30 @@ def lined_up(recommendations, cue, ghost, target=None) -> list[Recommendation]:
     the cue ball to the game's ghost ring inside its window (and the game's
     target, when known, the ball the cue ball hits first). A kick's ring lies
     where the cue ball meets the cushion; one drawn past the bounce, at the
-    ball, is mirrored back in the kick's cushion."""
+    ball, is mirrored back in the kick's cushion.
+
+    With ball in hand (``place``) the direction is taken from the spot: the
+    ring always touches the first ball, so a ring inside the window seen from
+    there is on the stretch of that ball's side that pots, wherever the cue
+    ball was really put (on the near side: seen from the spot, the far side
+    lies in the same directions)."""
     if not recommendations or cue is None or ghost is None:
         return list(recommendations or [])
     out = []
     for rec in recommendations:
+        origin = rec.place if rec.place is not None else cue
         points = [(ghost[0], ghost[1])]
         if rec.kind == "kick" and rec.cushion is not None and len(rec.cue_path) > 2:
             bx, by = rec.cue_path[1]
             points.append((2 * bx - ghost[0], ghost[1]) if rec.cushion in (0, 2) else (ghost[0], 2 * by - ghost[1]))
         inside = False
         for gx, gy in points:
-            aim = math.degrees(math.atan2(gy - cue[1], gx - cue[0]))
+            aim = math.degrees(math.atan2(gy - origin[1], gx - origin[0]))
             inside = inside or (_angle_off(aim, rec.window[0]) >= 0 and _angle_off(rec.window[1], aim) >= 0)
         first = rec.first or rec.ball
+        if inside and rec.place is not None:
+            inside = (math.hypot(ghost[0] - origin[0], ghost[1] - origin[1])
+                      < math.hypot(first[0] - origin[0], first[1] - origin[1]))
         if inside and target is not None:
             inside = math.hypot(target[0] - first[0], target[1] - first[1]) <= first[2] * 1.5
         out.append(replace(rec, lined_up=inside) if inside != rec.lined_up else rec)
@@ -876,6 +1119,10 @@ class ShotAdvisor:
     MOVE_RADII = .8
     TABLE_RADII = .5
     STILL_SECONDS = 1.5
+    # Ball in hand: a detection that missed the glove (dragged fast, a
+    # blurred frame) keeps the spots shown for this long while the other
+    # balls stay put, rather than showing shots from where the ball is.
+    HAND_HOLD_SECONDS = .6
 
     def __init__(self):
         self.reset()
@@ -887,6 +1134,34 @@ class ShotAdvisor:
         self._targets = None
         self._shot_cue = None
         self._shots: list[Recommendation] = []
+        self._hand_key = None
+        self._hand_targets = None
+        self._hand_shots: list[Recommendation] = []
+        self._hand_at = -math.inf
+
+    def _in_hand(self, detection, cue, balls, radius: float, hud) -> list[Recommendation]:
+        """Ball in hand: where to put the cue ball (``find_placements``),
+        worked out again only when the other balls or the balls that may be
+        potted changed; the cue ball itself moves as the player drags it.
+        The balls stand still then (the glove shows once they stopped), so
+        there is no wait."""
+        key = (tuple(detection.table), [(b[0], b[1]) for b in balls], radius)
+        reach = self.MOVE_RADII * radius
+        # Normal shots are worked out afresh after the ball is placed.
+        self._key, self._targets = None, None
+        targets = game_targets(balls, getattr(detection, "eight", None), hud, getattr(detection, "ball_looks", None))
+        if targets is None or racked(balls, radius):
+            return []
+        wanted = [(balls[i][0], balls[i][1]) for i in targets]
+        old = self._hand_key
+        same = (old is not None
+                and max(abs(a - b) for a, b in zip(key[0], old[0])) <= self.TABLE_RADII * radius
+                and _unmatched(key[1], old[1], reach) <= 1)
+        if (not same or self._hand_targets is None or len(wanted) != len(self._hand_targets)
+                or _unmatched(wanted, self._hand_targets, reach) > 0):
+            self._hand_key, self._hand_targets = key, wanted
+            self._hand_shots = find_placements(detection.table, balls, targets, radius)
+        return lined_up(self._hand_shots, cue, getattr(detection, "ghost", None), getattr(detection, "target", None))
 
     def _same(self, key) -> bool:
         if self._key is None:
@@ -920,6 +1195,13 @@ class ShotAdvisor:
         balls = [b for b in detection.balls
                  if b[3] != "cue" and math.hypot(b[0] - cue[0], b[1] - cue[1]) > cue[2] * .5]
         radius = float(np.median([cue[2]] + [b[2] for b in balls]))
+        if getattr(detection, "in_hand", None) is not None:
+            self._hand_at = now
+            return self._in_hand(detection, cue, balls, radius, hud) if balls else []
+        if (self._hand_key is not None and balls and now - self._hand_at <= self.HAND_HOLD_SECONDS
+                and _unmatched([(b[0], b[1]) for b in balls], self._hand_key[1], self.MOVE_RADII * radius) <= 1):
+            return self._in_hand(detection, cue, balls, radius, hud)
+        self._hand_key, self._hand_targets, self._hand_shots = None, None, []
         reach = self.MOVE_RADII * radius
         key = (tuple(detection.table), [tuple(cue[:2])] + [(b[0], b[1]) for b in balls], radius)
         if not self._same(key):

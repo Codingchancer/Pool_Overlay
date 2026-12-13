@@ -23,8 +23,13 @@ three ways:
   mirror) and with a mirror cushion (all the speed kept, no friction), as the
   finder plans them. Which of the two the game is like is not measured yet.
 
+With ``--in-hand`` the cue ball is in hand (``find_placements``): every
+shot is played the same three ways with the cue ball put on its spot, and
+each spot is checked to be on the table and clear of every ball.
+
     python shot_finder_check.py --count 300
     python shot_finder_check.py --count 300 --kinds straight     # as before banks
+    python shot_finder_check.py --count 300 --in-hand
 """
 
 from __future__ import annotations
@@ -40,7 +45,7 @@ import numpy as np
 
 import fake_game
 from pool_physics import Ball as PhysicsBall, simulate_shot
-from shot_finder import AIM_SPREAD_DEG, KINDS, POSITION_SPREAD_RADII, find_shots
+from shot_finder import AIM_SPREAD_DEG, KINDS, POSITION_SPREAD_RADII, find_placements, find_shots
 from sim_game import PHYSICS_WIDTH
 
 SHOT_KINDS = ("pot", "cut", "bank", "scatter", "rack")
@@ -84,10 +89,19 @@ def _truth_drops(scene, shot, number: int, first: int, aim_deg: float) -> bool:
     direction = _unit(balls[first][0] - points[-1][0], balls[first][1] - points[-1][1])
     if shot.kind == "combo":
         rest = {n: p for n, p in balls.items() if n != first}
-        points, stop = fake_game.truth_path(balls[first], direction, table, r, bounces=0, balls=list(rest.values()))
-        if stop != "ball" or _touched(points[-1], rest, r) != number:
-            return False
-        direction = _unit(balls[number][0] - points[-1][0], balls[number][1] - points[-1][1])
+        (fx, fy), (bx, by) = balls[first], balls[number]
+        toward = _unit(bx - fx, by - fy)
+        if math.hypot(bx - fx, by - fy) < 2 * r + 1e-2:
+            # Frozen to it (or read as overlapping it): pushed into it, it
+            # goes along the line of centres.
+            if direction[0] * toward[0] + direction[1] * toward[1] <= 0:
+                return False
+            direction = toward
+        else:
+            points, stop = fake_game.truth_path(balls[first], direction, table, r, bounces=0, balls=list(rest.values()))
+            if stop != "ball" or _touched(points[-1], rest, r) != number:
+                return False
+            direction = _unit(bx - points[-1][0], by - points[-1][1])
     others = [p for n, p in balls.items() if n not in (number, first)]
     outcome, where, _ = fake_game.truth_pot(balls[number], direction, table, r, balls=others,
                                             bounces=1 if shot.kind == "bank" else 0)
@@ -113,7 +127,7 @@ def _play_in_physics(scene, shot, number: int, cushion=None):
                                                                       shot.ghost[1] - scene.cue[1])
     dist = _length(shot.ball_path) + _length(shot.first_path)
     cut = shot.cut_deg
-    if shot.kind == "combo":
+    if shot.kind == "combo" and _length(shot.first_path) > 1e-6:   # frozen: no leg between them
         (fx, fy), (ax, ay) = shot.first_path
         u, v = _unit(ax - fx, ay - fy), _unit(shot.ball[0] - ax, shot.ball[1] - ay)
         cut = math.degrees(math.acos(max(-1.0, min(1.0, math.cos(math.radians(cut)) * (u[0] * v[0] + u[1] * v[1])))))
@@ -140,11 +154,20 @@ def _number(scene, ball) -> int:
     return next(n for n, p in scene.balls.items() if math.hypot(p[0] - ball[0], p[1] - ball[1]) < 1e-6)
 
 
-def run(count: int, seed0: int = 0, quiet: bool = False, kinds=KINDS) -> dict:
+def _spot_ok(scene, spot) -> bool:
+    """Is ``spot`` a place the cue ball may be put: inside the cushion lines,
+    touching no ball?"""
+    x0, y0, w, h = scene.table
+    r = scene.radius
+    inside = x0 + r <= spot[0] <= x0 + w - r and y0 + r <= spot[1] <= y0 + h - r
+    return inside and all(math.hypot(spot[0] - p[0], spot[1] - p[1]) >= 2 * r for p in scene.balls.values())
+
+
+def run(count: int, seed0: int = 0, quiet: bool = False, kinds=KINDS, in_hand: bool = False) -> dict:
     rng = np.random.default_rng(12345)
     stats = dict(scenes=0, with_shot=0, shots=0, truth_ok=0, noisy=0, noisy_pot=0, chance_sum=0.0,
                  physics_ok=0, physics_first=0, scratch_warned=0, scratch_unwarned=0, top_physics_ok=0,
-                 seconds=0.0, low=0)
+                 seconds=0.0, low=0, spots_ok=0, slowest=0.0)
     by_kind = defaultdict(lambda: defaultdict(float))
     stats["kinds"] = by_kind
     for i in range(count):
@@ -154,12 +177,22 @@ def run(count: int, seed0: int = 0, quiet: bool = False, kinds=KINDS) -> dict:
         balls = [(*scene.balls[n], scene.radius) for n in numbers]
         targets = [k for k, n in enumerate(numbers) if n != 8] or list(range(len(numbers)))
         started = time.perf_counter()
-        shots = find_shots(scene.table, (*scene.cue, scene.radius), balls, targets, radius=scene.radius,
-                           kinds=kinds)
-        stats["seconds"] += time.perf_counter() - started
+        if in_hand:
+            shots = find_placements(scene.table, balls, targets, radius=scene.radius,
+                                    kinds=tuple(k for k in kinds if k != "kick"))
+        else:
+            shots = find_shots(scene.table, (*scene.cue, scene.radius), balls, targets, radius=scene.radius,
+                               kinds=kinds)
+        took = time.perf_counter() - started
+        stats["seconds"] += took
+        stats["slowest"] = max(stats["slowest"], took)
         stats["scenes"] += 1
         stats["with_shot"] += bool(shots)
+        layout = scene
         for rank, shot in enumerate(shots):
+            if in_hand:
+                stats["spots_ok"] += _spot_ok(layout, shot.place)
+                scene = SimpleNamespace(table=layout.table, radius=layout.radius, cue=shot.place, balls=layout.balls)
             number = _number(scene, shot.ball)
             first = _number(scene, shot.first) if shot.first is not None else number
             kind = by_kind[shot.kind]
@@ -205,11 +238,14 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--kinds", default=",".join(KINDS), help="of " + ", ".join(KINDS))
+    parser.add_argument("--in-hand", action="store_true", help="the cue ball in hand: where to put it")
     args = parser.parse_args(argv)
-    s = run(args.count, args.seed, args.quiet, tuple(args.kinds.split(",")))
+    s = run(args.count, args.seed, args.quiet, tuple(args.kinds.split(",")), args.in_hand)
     print(f"{s['scenes']} layouts, {s['with_shot']} with a shot, {s['shots']} shots shown "
-          f"({1000 * s['seconds'] / max(1, s['scenes']):.1f} ms a layout; {s['low']} below 5%, "
-          f"shown as nothing better was found)")
+          f"({1000 * s['seconds'] / max(1, s['scenes']):.1f} ms a layout, slowest {1000 * s['slowest']:.0f} ms; "
+          f"{s['low']} below 5%, shown as nothing better was found)")
+    if args.in_hand:
+        print(f"ball in hand: {s['spots_ok']}/{s['shots']} spots on the table and clear of every ball")
     print(f"exact geometry, aimed at the window's middle: {s['truth_ok']}/{s['shots']} drop")
     print(f"with aim error ({AIM_SPREAD_DEG} deg typical) and balls read {POSITION_SPREAD_RADII} radii off: "
           f"{s['noisy_pot']}/{s['noisy']} drop, "
